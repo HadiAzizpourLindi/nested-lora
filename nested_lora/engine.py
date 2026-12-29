@@ -362,7 +362,7 @@ class NestedLoRAEngine:
 
         log_p_cur = F.log_softmax(shift_cur[mask], dim=-1)
         p_ref = F.softmax(shift_ref[mask], dim=-1)
-        return F.kl_div(log_p_cur, p_ref, reduction="batchmean")
+        return F.kl_div(log_p_cur, p_ref, reduction="batchmean").clamp_min(0.0)
 
     def _train_loop(
         self,

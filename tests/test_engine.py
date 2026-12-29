@@ -408,6 +408,7 @@ def test_kl_apply_to_replay_only_and_replay_sizing(tmp_path, monkeypatch):
         fast_alpha=4,
         slow_r=4,
         slow_alpha=8,
+        slow_lr=1e-2,
         kl_weight=0.5,
         kl_reference="base",
         kl_apply_to="replay_only",
