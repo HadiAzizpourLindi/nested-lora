@@ -4,9 +4,10 @@ Practical continual learning for local LLMs inspired by **Nested Learning** and 
 
 Instead of naive online fine-tuning (which causes catastrophic forgetting), `NestedLoRA` freezes the base model and orchestrates two LoRA adapters operating at different frequencies:
 
-- **Fast LoRA (Hippocampus):** Rapidly absorbs new daily facts and user interactions.
-- **Slow LoRA (Neocortex):** Consolidates verified knowledge during offline `sleep_consolidate()` cycles using a persistent **Replay Buffer** (Reservoir Sampling).
-- **Regression Gate:** Automatically evaluates core reasoning/knowledge after every update and rolls back weights if degradation exceeds your threshold.
+- **Salience Scorer:** Filters trivial chatter, duplicates, and prompt-injection patterns before fast updates, optionally modulated by model surprise (response cross-entropy loss).
+- **Fast LoRA (Hippocampus):** Rapidly absorbs new daily facts and user interactions on top of frozen Slow LoRA weights.
+- **Slow LoRA (Neocortex):** Consolidates verified knowledge during offline `sleep_consolidate()` cycles using a persistent **Replay Buffer** (Reservoir Sampling) and **KL-Divergence regularization** anchored to the frozen base model (zero extra VRAM, default `kl_weight=0.05`).
+- **Regression Gate:** Automatically evaluates core reasoning/knowledge after every update using prompt-aligned word-boundary matching and rolls back weights if degradation exceeds your threshold.
 
 ## Quickstart
 
@@ -25,5 +26,5 @@ pytest -v
 ## Roadmap
 
 - [ ] 4-bit QLoRA support via `bitsandbytes`
-- [ ] KL-Divergence regularization during `sleep_consolidate`
-- [ ] Salience scorer to filter noisy interactions before fast updates
+- [x] KL-Divergence regularization during `sleep_consolidate`
+- [x] Salience scorer to filter noisy interactions before fast updates

@@ -26,6 +26,15 @@ class NestedLoRAConfig:
     reset_fast_after_consolidation: bool = True
     max_seq_length: int = 512
 
+    # KL-Divergence regularization during sleep_consolidate()
+    kl_weight: float = 0.05
+    kl_reference: str = "base"  # "base" or "none"
+
+    # Salience scorer before learn_fast()
+    enable_salience_filter: bool = True
+    salience_threshold: float = 0.35
+    salience_surprise_weight: float = 0.4
+
     # Replay buffer and regression gate settings
     replay_buffer_max_size: int = 1000
     replay_ratio: float = 0.4

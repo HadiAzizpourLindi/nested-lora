@@ -1,12 +1,14 @@
 from .config import NestedLoRAConfig
 from .regression_gate import RegressionGate
 from .replay_buffer import ReplayBuffer
+from .salience import SalienceScorer
 
 __all__ = [
     "NestedLoRAConfig",
     "NestedLoRAEngine",
     "RegressionGate",
     "ReplayBuffer",
+    "SalienceScorer",
 ]
 
 
