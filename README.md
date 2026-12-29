@@ -61,6 +61,15 @@ pytest -v
 | **`0.05` (default)** | **1.00** | **0.75** | **0.75** | **1.97** | **1.79** |
 | `0.10` | 1.00 | 0.50 | 0.75 | 1.67 | 1.44 |
 
+### GPU Benchmark (`Qwen/Qwen2.5-1.5B-Instruct`, Kaggle Tesla T4 `sm_75`)
+
+Environment: `torch 2.11.0+cu130`, `transformers 5.20.2`, `peft 0.21.2`, `bitsandbytes 0.51.0` (`19/19` tests passed; `_resolve_dtype("cuda")` auto-selected `float16`).
+
+| Mode | `init_sec` | Mem After Init | Peak VRAM | `d1_fast` | `d1_sleep` | `d2_sleep` (`D1` / `D2`) | `final_core` | Rollback Stress | `svd_diag` |
+|---|---:|---:|---:|---|---|---|---|---|---|
+| **FP16** (`load_in_4bit=False`) | 27.62s | 3124.1 MB | 3570.7 MB | `rolled_back` (`gate=0.9`) | `skipped` | `0.25` / `0.50` (`kl=0.875`) | **1.00** | `0.0 → 1.0` | `ok` |
+| **4-bit QLoRA** (`NF4`, `gc=True`) | 5.24s | **1665.4 MB** | **2105.9 MB (−41%)** | `approved` (**4/4 recall**) | `consolidated` (`0.25`, `kl=0.660`) | `0.50` / `0.50` (`kl=1.548`) | **1.00** | `0.0 → 1.0` | `ok` |
+
 ## Roadmap
 
 - [x] 4-bit QLoRA support via `bitsandbytes`
