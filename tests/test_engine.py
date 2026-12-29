@@ -269,6 +269,7 @@ def test_engine_kl_regularization_in_sleep_consolidate(tmp_path, monkeypatch):
         slow_alpha=8,
         kl_weight=0.5,
         kl_reference="base",
+        kl_apply_to="all",
         enable_salience_filter=False,
         device="cpu",
     )

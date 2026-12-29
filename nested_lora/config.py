@@ -20,7 +20,15 @@ class NestedLoRAConfig:
     sleep_epochs: int = 8
 
     target_modules: List[str] = field(
-        default_factory=lambda: ["q_proj", "v_proj", "k_proj", "o_proj"]
+        default_factory=lambda: [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ]
     )
 
     # Prompt formatting & consolidation behavior
@@ -33,7 +41,7 @@ class NestedLoRAConfig:
     # KL-Divergence regularization during sleep_consolidate()
     kl_weight: float = 0.05
     kl_reference: str = "base"  # "base" or "none"
-    kl_apply_to: str = "all"  # "all" or "replay_only"
+    kl_apply_to: str = "replay_only"  # "all" or "replay_only"
 
     # Salience scorer before learn_fast()
     enable_salience_filter: bool = True
