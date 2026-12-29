@@ -305,3 +305,67 @@ def test_engine_kl_regularization_in_sleep_consolidate(tmp_path, monkeypatch):
     engine_no_kl.config.kl_reference = "invalid"
     with pytest.raises(ValueError, match="Unsupported kl_reference"):
         engine_no_kl.sleep_consolidate(epochs=1)
+
+
+def test_qlora_requires_cuda_and_skips_to_device(monkeypatch):
+    from nested_lora.engine import _load_base_model, _resolve_dtype
+
+    assert _resolve_dtype("cpu") == torch.float32
+
+    cfg = NestedLoRAConfig(base_model_name="tiny", load_in_4bit=True, device="cpu")
+    with pytest.raises(ValueError, match="CUDA-capable GPU"):
+        _load_base_model(cfg, "cpu")
+
+    # Simulate pre-Ampere GPU (e.g. Tesla T4 sm_75) -> float16
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx=0: (7, 5))
+    assert _resolve_dtype("cuda") == torch.float16
+
+    # Simulate Ampere+ GPU (e.g. A100 sm_80) -> bfloat16
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx=0: (8, 0))
+    assert _resolve_dtype("cuda") == torch.bfloat16
+
+    # Verify quantized loader passes quantization_config + device_map and skips .to()
+    import sys, types
+    captured = {}
+
+    class FakeModel:
+        def to(self, *args, **kwargs):
+            raise AssertionError("Quantized 4-bit model must not call .to()")
+
+    import transformers
+
+    class FakeBnBConfig:
+        def __init__(self, **kwargs):
+            captured["bnb_kwargs"] = kwargs
+
+    monkeypatch.setattr(transformers, "BitsAndBytesConfig", FakeBnBConfig)
+    fake_bnb = types.ModuleType("bitsandbytes")
+    monkeypatch.setitem(sys.modules, "bitsandbytes", fake_bnb)
+
+    def fake_from_pretrained(name, **kwargs):
+        captured["name"] = name
+        captured["kwargs"] = kwargs
+        return FakeModel()
+
+    def fake_prepare(model, use_gradient_checkpointing=False):
+        captured["prepared_gc"] = use_gradient_checkpointing
+        return model
+
+    monkeypatch.setattr("nested_lora.engine.AutoModelForCausalLM.from_pretrained", fake_from_pretrained)
+    monkeypatch.setattr("nested_lora.engine.prepare_model_for_kbit_training", fake_prepare)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx=0: (7, 5))
+
+    cfg_gpu = NestedLoRAConfig(
+        base_model_name="tiny-4bit",
+        load_in_4bit=True,
+        gradient_checkpointing=True,
+        device="cuda",
+    )
+    _load_base_model(cfg_gpu, "cuda")
+    assert captured["name"] == "tiny-4bit"
+    assert isinstance(captured["kwargs"]["quantization_config"], FakeBnBConfig)
+    assert captured["bnb_kwargs"]["load_in_4bit"] is True
+    assert captured["bnb_kwargs"]["bnb_4bit_compute_dtype"] == torch.float16
+    assert captured["kwargs"]["device_map"] == {"": 0}
+    assert captured["prepared_gc"] is True
