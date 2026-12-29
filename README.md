@@ -6,7 +6,7 @@ Instead of naive online fine-tuning (which causes catastrophic forgetting), `Nes
 
 - **Salience Scorer:** Filters trivial chatter, duplicates, and prompt-injection patterns before fast updates, optionally modulated by model surprise (response cross-entropy loss).
 - **Fast LoRA (Hippocampus):** Rapidly absorbs new daily facts and user interactions on top of frozen Slow LoRA weights.
-- **Slow LoRA (Neocortex):** Consolidates verified knowledge during offline `sleep_consolidate()` cycles using a persistent **Replay Buffer** (Reservoir Sampling) and **KL-Divergence regularization** anchored to the frozen base model (zero extra VRAM).
+- **Slow LoRA (Neocortex):** Consolidates verified knowledge during offline `sleep_consolidate()` cycles using a persistent **Replay Buffer** (Reservoir Sampling) and **KL-Divergence regularization** anchored to the frozen base model (zero extra VRAM, default `kl_weight=0.05`).
 - **Regression Gate:** Automatically evaluates core reasoning/knowledge after every update using prompt-aligned word-boundary matching and rolls back weights if degradation exceeds your threshold.
 
 ## Quickstart

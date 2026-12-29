@@ -27,7 +27,7 @@ class NestedLoRAConfig:
     max_seq_length: int = 512
 
     # KL-Divergence regularization during sleep_consolidate()
-    kl_weight: float = 0.1
+    kl_weight: float = 0.05
     kl_reference: str = "base"  # "base" or "none"
 
     # Salience scorer before learn_fast()
