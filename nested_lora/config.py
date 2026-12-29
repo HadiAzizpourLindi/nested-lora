@@ -10,16 +10,21 @@ class NestedLoRAConfig:
     # Fast LoRA: rapid adaptation on daily interactions
     fast_r: int = 8
     fast_alpha: int = 16
-    fast_lr: float = 2e-4
+    fast_lr: float = 3e-4
 
     # Slow LoRA: stable consolidation during sleep cycles
     slow_r: int = 16
     slow_alpha: int = 32
-    slow_lr: float = 5e-5
+    slow_lr: float = 1e-4
 
     target_modules: List[str] = field(
         default_factory=lambda: ["q_proj", "v_proj", "k_proj", "o_proj"]
     )
+
+    # Prompt formatting & consolidation behavior
+    use_chat_template: bool = True
+    reset_fast_after_consolidation: bool = True
+    max_seq_length: int = 512
 
     # Replay buffer and regression gate settings
     replay_buffer_max_size: int = 1000

@@ -27,6 +27,10 @@ def test_replay_buffer_respects_max_size(tmp_path):
     assert len(rb.buffer) == 5
     assert rb.seen_count == 20
 
+    rb_reloaded = ReplayBuffer(filepath=str(buffer_file), max_size=5)
+    assert len(rb_reloaded.buffer) == 5
+    assert rb_reloaded.seen_count == 20
+
 
 def test_replay_buffer_sampling(tmp_path):
     buffer_file = tmp_path / "replay_sample.jsonl"

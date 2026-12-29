@@ -59,3 +59,38 @@ def test_regression_gate_rejects_when_score_drops():
     approved, score = gate.check(model, tokenizer, device="cpu")
     assert approved is False
     assert score == 0.0
+
+
+def test_regression_gate_word_boundary_avoids_partial_match():
+    suite = [
+        {"prompt": "2+2?", "expected_substring": "4"},
+        {"prompt": "12+15?", "expected_substring": "27"},
+    ]
+    gate = RegressionGate(eval_suite=suite, max_allowed_drop=0.05)
+    model = DummyModel()
+    tokenizer = DummyTokenizer()
+
+    tokenizer._next_output = "The answer is 42 in 1927"
+    assert gate.evaluate(model, tokenizer, device="cpu") == 0.0
+
+    tokenizer._next_output = "4, and 27."
+    assert gate.evaluate(model, tokenizer, device="cpu") == 1.0
+
+
+def test_regression_gate_uses_format_prompt_hook():
+    seen = []
+
+    class RecordingTokenizer(DummyTokenizer):
+        def __call__(self, text, return_tensors="pt"):
+            seen.append(text)
+            return super().__call__(text, return_tensors=return_tensors)
+
+    suite = [{"prompt": "2+2?", "expected_substring": "4"}]
+    gate = RegressionGate(
+        eval_suite=suite,
+        format_prompt=lambda p: f"<user>{p}</user><assistant>",
+    )
+    tokenizer = RecordingTokenizer()
+    tokenizer._next_output = "4"
+    assert gate.evaluate(DummyModel(), tokenizer, device="cpu") == 1.0
+    assert seen == ["<user>2+2?</user><assistant>"]
