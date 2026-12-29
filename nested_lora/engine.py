@@ -4,7 +4,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 import transformers
-from peft import LoraConfig, PeftModel, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from .config import NestedLoRAConfig
@@ -20,6 +20,54 @@ def _dtype_kwarg(dtype: torch.dtype) -> Dict[str, torch.dtype]:
     major, minor = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
     key = "dtype" if (major, minor) >= (4, 56) else "torch_dtype"
     return {key: dtype}
+
+
+def _resolve_dtype(device: str) -> torch.dtype:
+    """Pick bfloat16 on Ampere+, float16 on pre-Ampere GPUs (e.g. T4), float32 on CPU."""
+    if not str(device).startswith("cuda") or not torch.cuda.is_available():
+        return torch.float32
+    major, _ = torch.cuda.get_device_capability(0)
+    return torch.bfloat16 if major >= 8 else torch.float16
+
+
+def _load_base_model(config: NestedLoRAConfig, device: str):
+    dtype = _resolve_dtype(device)
+    if not config.load_in_4bit:
+        model = AutoModelForCausalLM.from_pretrained(
+            config.base_model_name,
+            **_dtype_kwarg(dtype),
+        ).to(device)
+        if config.gradient_checkpointing:
+            model.gradient_checkpointing_enable()
+        return model
+
+    if not str(device).startswith("cuda") or not torch.cuda.is_available():
+        raise ValueError("load_in_4bit=True requires a CUDA-capable GPU.")
+
+    try:
+        import bitsandbytes  # noqa: F401
+        from transformers import BitsAndBytesConfig
+    except ImportError as exc:
+        raise ImportError(
+            "4-bit QLoRA requires bitsandbytes. Install with: pip install 'nested-lora[qlora]'"
+        ) from exc
+
+    bnb_config = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type=config.bnb_4bit_quant_type,
+        bnb_4bit_use_double_quant=config.bnb_4bit_use_double_quant,
+        bnb_4bit_compute_dtype=dtype,
+    )
+    model = AutoModelForCausalLM.from_pretrained(
+        config.base_model_name,
+        quantization_config=bnb_config,
+        device_map={"": 0},
+        **_dtype_kwarg(dtype),
+    )
+    model = prepare_model_for_kbit_training(
+        model, use_gradient_checkpointing=config.gradient_checkpointing
+    )
+    return model
 
 
 class NestedLoRAEngine:
@@ -62,11 +110,7 @@ class NestedLoRAEngine:
         if self.gate.format_prompt is None:
             self.gate.format_prompt = self._format_prompt
 
-        dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
-        base_model = AutoModelForCausalLM.from_pretrained(
-            config.base_model_name,
-            **_dtype_kwarg(dtype),
-        ).to(self.device)
+        base_model = _load_base_model(config, self.device)
 
         self._fast_cfg = LoraConfig(
             r=config.fast_r,
@@ -253,7 +297,11 @@ class NestedLoRAEngine:
 
         comb_type = "linear" if self.config.fast_r == self.config.slow_r else "svd"
         orig_dtype = next(self.model.parameters()).dtype
-        casted_for_svd = comb_type == "svd" and orig_dtype == torch.bfloat16
+        casted_for_svd = (
+            (not self.config.load_in_4bit)
+            and comb_type == "svd"
+            and orig_dtype in (torch.bfloat16, torch.float16)
+        )
         try:
             if casted_for_svd:
                 self.model.to(torch.float32)

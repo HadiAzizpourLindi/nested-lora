@@ -13,7 +13,20 @@ Instead of naive online fine-tuning (which causes catastrophic forgetting), `Nes
 
 ```bash
 pip install -r requirements.txt
+# Optional 4-bit QLoRA support on CUDA GPUs:
+pip install -e ".[qlora]"
+
 python examples/demo.py
+```
+
+Enable 4-bit QLoRA on a CUDA GPU via `NestedLoRAConfig`:
+
+```python
+config = NestedLoRAConfig(
+    base_model_name="Qwen/Qwen2.5-3B-Instruct",
+    load_in_4bit=True,
+    gradient_checkpointing=True,
+)
 ```
 
 ## Running Tests
@@ -23,8 +36,33 @@ pip install pytest
 pytest -v
 ```
 
+## Benchmarks (`Qwen/Qwen2.5-0.5B-Instruct`, Kaggle CPU `float32`)
+
+### MVP (`f023f20`) vs Persistence + Training Fixes (`c453732`, PR #1)
+
+| Metric | MVP (`f023f20`) | Fixed (`c453732`) |
+|---|---:|---:|
+| Unit tests (`pytest -v`) | 5 passed | **11 passed** |
+| Day 1 `learn_fast` recall | 0/4 (0%) | **4/4 (100%)** |
+| Day 1 `sleep_consolidate` recall | 0/4 (0%) | **3/4 (75%)** |
+| Day 2 `sleep_consolidate` (D1 \| D2) | 0/4 \| 0/4 | **3/4 \| 4/4** |
+| Core reasoning (`core_tests`) | 6/6 (with drift/EOS issues) | **6/6 (clean EOS)** |
+| `pending_experiences` across restart | `1 → 0` (lost) | **`1 → 1` (preserved)** |
+| `ReplayBuffer.seen_count` reload | `25 → 5` (broken) | **`25 → 25` (fixed)** |
+| Rollback stress (`lr=2e-3`, poison) | Core restored | **Core + D1 + D2 restored** |
+
+### KL-Divergence Regularization Sweep (`sleep_consolidate`, `kl_reference="base"`)
+
+| `kl_weight` | `core` | `D1` | `D2` | `avg_kl_d1` | `avg_kl_d2` |
+|---:|---:|---:|---:|---:|---:|
+| `0.00` (`none`) | 1.00 | 0.75 | 1.00 | 5.10 | 4.63 |
+| `0.02` | 1.00 | 0.75 | 0.75 | 2.70 | 2.45 |
+| `0.03` | 1.00 | 0.75 | 0.75 | 2.72 | 2.48 |
+| **`0.05` (default)** | **1.00** | **0.75** | **0.75** | **1.97** | **1.79** |
+| `0.10` | 1.00 | 0.50 | 0.75 | 1.67 | 1.44 |
+
 ## Roadmap
 
-- [ ] 4-bit QLoRA support via `bitsandbytes`
+- [x] 4-bit QLoRA support via `bitsandbytes`
 - [x] KL-Divergence regularization during `sleep_consolidate`
 - [x] Salience scorer to filter noisy interactions before fast updates

@@ -35,6 +35,12 @@ class NestedLoRAConfig:
     salience_threshold: float = 0.35
     salience_surprise_weight: float = 0.4
 
+    # Optional 4-bit QLoRA (requires CUDA + bitsandbytes)
+    load_in_4bit: bool = False
+    bnb_4bit_quant_type: str = "nf4"
+    bnb_4bit_use_double_quant: bool = True
+    gradient_checkpointing: bool = False
+
     # Replay buffer and regression gate settings
     replay_buffer_max_size: int = 1000
     replay_ratio: float = 0.4
