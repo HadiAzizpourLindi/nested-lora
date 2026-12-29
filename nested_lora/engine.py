@@ -2,6 +2,7 @@ import json
 import os
 from typing import Dict, List, Optional, Tuple
 import torch
+import torch.nn.functional as F
 import transformers
 from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -9,6 +10,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from .config import NestedLoRAConfig
 from .regression_gate import RegressionGate
 from .replay_buffer import ReplayBuffer
+from .salience import SalienceScorer
 
 
 def _dtype_kwarg(dtype: torch.dtype) -> Dict[str, torch.dtype]:
@@ -23,9 +25,23 @@ def _dtype_kwarg(dtype: torch.dtype) -> Dict[str, torch.dtype]:
 class NestedLoRAEngine:
     """Multi-speed continual learning engine (Fast LoRA + Slow LoRA + Sleep Consolidation)."""
 
-    def __init__(self, config: NestedLoRAConfig, regression_gate: RegressionGate):
+    def __init__(
+        self,
+        config: NestedLoRAConfig,
+        regression_gate: RegressionGate,
+        salience_scorer: Optional[SalienceScorer] = None,
+    ):
         self.config = config
         self.gate = regression_gate
+        if salience_scorer is not None:
+            self.salience_scorer: Optional[SalienceScorer] = salience_scorer
+        elif config.enable_salience_filter:
+            self.salience_scorer = SalienceScorer(
+                threshold=config.salience_threshold,
+                surprise_weight=config.salience_surprise_weight,
+            )
+        else:
+            self.salience_scorer = None
         self.device = config.device if torch.cuda.is_available() else "cpu"
 
         os.makedirs(config.workspace_dir, exist_ok=True)
@@ -258,14 +274,45 @@ class NestedLoRAEngine:
             self.model.delete_adapter("combined")
         return approved, score
 
-    def _train_step(
+    @torch.no_grad()
+    def _compute_response_loss(self, sample: Dict[str, str], active_adapters: List[str]) -> float:
+        prev_active = self._get_active_adapters()
+        was_training = self.model.training
+        self._set_active_adapters(active_adapters)
+        self.model.eval()
+        try:
+            batch = self._tokenize_sample(sample["prompt"], sample["response"])
+            return float(self.model(**batch).loss.item())
+        finally:
+            if prev_active:
+                self._set_active_adapters(prev_active)
+            if was_training:
+                self.model.train()
+
+    @staticmethod
+    def _compute_kl_loss(
+        cur_logits: torch.Tensor, ref_logits: torch.Tensor, labels: torch.Tensor
+    ) -> torch.Tensor:
+        shift_cur = cur_logits[:, :-1, :].float()
+        shift_ref = ref_logits[:, :-1, :].float()
+        shift_labels = labels[:, 1:]
+        mask = shift_labels != -100
+        if not mask.any():
+            return torch.tensor(0.0, device=cur_logits.device)
+
+        log_p_cur = F.log_softmax(shift_cur[mask], dim=-1)
+        p_ref = F.softmax(shift_ref[mask], dim=-1)
+        return F.kl_div(log_p_cur, p_ref, reduction="batchmean")
+
+    def _train_loop(
         self,
         adapter_name: str,
         samples: List[Dict[str, str]],
         lr: float,
         epochs: int = 1,
         active_adapters: Optional[List[str]] = None,
-    ) -> float:
+        kl_weight: float = 0.0,
+    ) -> Dict[str, float]:
         targets = active_adapters if active_adapters is not None else [adapter_name]
         self._set_active_adapters(targets)
         self.model.train()
@@ -278,12 +325,35 @@ class NestedLoRAEngine:
         optimizer = torch.optim.AdamW(trainable, lr=lr)
 
         total_loss = 0.0
+        total_ce = 0.0
+        total_kl = 0.0
         steps = 0
         for _ in range(epochs):
             for sample in samples:
                 batch = self._tokenize_sample(sample["prompt"], sample["response"])
+                ref_logits = None
+                if kl_weight > 0.0:
+                    with torch.no_grad():
+                        was_training = self.model.training
+                        self.model.eval()
+                        try:
+                            with self.model.disable_adapter():
+                                ref_logits = self.model(
+                                    input_ids=batch["input_ids"],
+                                    attention_mask=batch["attention_mask"],
+                                ).logits.detach()
+                        finally:
+                            if was_training:
+                                self.model.train()
+
                 outputs = self.model(**batch)
-                loss = outputs.loss
+                ce_loss = outputs.loss
+                if ref_logits is not None:
+                    kl_loss = self._compute_kl_loss(outputs.logits, ref_logits, batch["labels"])
+                    loss = ce_loss + kl_weight * kl_loss
+                else:
+                    kl_loss = torch.tensor(0.0, device=ce_loss.device)
+                    loss = ce_loss
 
                 optimizer.zero_grad()
                 loss.backward()
@@ -291,39 +361,92 @@ class NestedLoRAEngine:
                 optimizer.step()
 
                 total_loss += loss.item()
+                total_ce += ce_loss.item()
+                total_kl += kl_loss.item()
                 steps += 1
 
-        return total_loss / max(1, steps)
+        denom = max(1, steps)
+        return {
+            "loss": total_loss / denom,
+            "ce_loss": total_ce / denom,
+            "kl_loss": total_kl / denom,
+        }
+
+    def _train_step(
+        self,
+        adapter_name: str,
+        samples: List[Dict[str, str]],
+        lr: float,
+        epochs: int = 1,
+        active_adapters: Optional[List[str]] = None,
+    ) -> float:
+        return self._train_loop(
+            adapter_name,
+            samples,
+            lr=lr,
+            epochs=epochs,
+            active_adapters=active_adapters,
+        )["loss"]
 
     def learn_fast(self, samples: List[Dict[str, str]], epochs: int = 6) -> Dict:
         """Rapid learning on new daily interactions (Fast LoRA on top of frozen Slow LoRA)."""
         prev_active = self._get_active_adapters()
         wake_adapters = ["slow", "fast"] if "slow" in self.model.peft_config else ["fast"]
 
-        loss = self._train_step(
+        rejected: List[Dict] = []
+        if self.salience_scorer is not None:
+            existing = list(self.pending_experiences) + list(self.replay_buffer.buffer)
+            surprise_fn = (
+                (lambda s: self._compute_response_loss(s, wake_adapters))
+                if self.salience_scorer.surprise_weight > 0.0
+                else None
+            )
+            accepted_samples, rejected = self.salience_scorer.filter(
+                samples, existing_samples=existing, surprise_fn=surprise_fn
+            )
+            if not accepted_samples:
+                return {
+                    "status": "skipped",
+                    "reason": "No salient experiences",
+                    "accepted": 0,
+                    "filtered": len(rejected),
+                    "filtered_details": rejected,
+                }
+        else:
+            accepted_samples = samples
+
+        metrics = self._train_loop(
             "fast",
-            samples,
+            accepted_samples,
             lr=self.config.fast_lr,
             epochs=epochs,
             active_adapters=wake_adapters,
         )
+        loss = metrics["loss"]
         approved, score = self.gate.check(self.model, self.tokenizer, self.device)
 
+        extra = {
+            "accepted": len(accepted_samples),
+            "filtered": len(rejected),
+            "filtered_details": rejected,
+        }
         if approved:
             self._save_checkpoint("fast")
-            self.pending_experiences.extend(samples)
+            self.pending_experiences.extend(accepted_samples)
             self._save_pending()
             self._save_state()
-            return {"status": "approved", "loss": loss, "gate_score": score}
+            return {"status": "approved", "loss": loss, "gate_score": score, **extra}
 
         self._rollback("fast", restore_adapters=prev_active)
         self._save_state()
-        return {"status": "rolled_back", "loss": loss, "gate_score": score}
+        return {"status": "rolled_back", "loss": loss, "gate_score": score, **extra}
 
     def sleep_consolidate(self, epochs: int = 6) -> Dict:
-        """Sleep cycle: consolidate experiences into Slow LoRA with Replay Buffer."""
+        """Sleep cycle: consolidate experiences into Slow LoRA with Replay Buffer and optional KL penalty."""
         if not self.pending_experiences:
             return {"status": "skipped", "reason": "No new experiences"}
+        if self.config.kl_reference not in ("base", "none"):
+            raise ValueError(f"Unsupported kl_reference: {self.config.kl_reference!r}")
 
         prev_active = self._get_active_adapters()
         num_replay = max(
@@ -332,19 +455,28 @@ class NestedLoRAEngine:
         replay_samples = self.replay_buffer.sample(num_replay)
         combined_data = self.pending_experiences + replay_samples
 
-        loss = self._train_step(
+        effective_kl_weight = (
+            self.config.kl_weight if self.config.kl_reference == "base" else 0.0
+        )
+        metrics = self._train_loop(
             "slow",
             combined_data,
             lr=self.config.slow_lr,
             epochs=epochs,
             active_adapters=["slow"],
+            kl_weight=effective_kl_weight,
         )
+        loss_info = {
+            "loss": metrics["loss"],
+            "ce_loss": metrics["ce_loss"],
+            "kl_loss": metrics["kl_loss"],
+        }
         approved, score = self.gate.check(self.model, self.tokenizer, self.device)
 
         if not approved:
             self._rollback("slow", restore_adapters=prev_active)
             self._save_state()
-            return {"status": "rolled_back", "stage": "slow", "loss": loss, "gate_score": score}
+            return {"status": "rolled_back", "stage": "slow", **loss_info, "gate_score": score}
 
         if self.config.reset_fast_after_consolidation:
             self._save_checkpoint("slow")
@@ -354,7 +486,7 @@ class NestedLoRAEngine:
             self._reset_adapter("fast", self._fast_cfg)
             self._set_active_adapters(["slow"])
             self._save_state()
-            return {"status": "consolidated", "loss": loss, "gate_score": score}
+            return {"status": "consolidated", **loss_info, "gate_score": score}
 
         comb_approved, comb_score = self._build_and_check_combined()
         if not comb_approved:
@@ -363,7 +495,7 @@ class NestedLoRAEngine:
             return {
                 "status": "rolled_back",
                 "stage": "combined",
-                "loss": loss,
+                **loss_info,
                 "gate_score": comb_score,
             }
 
@@ -372,7 +504,7 @@ class NestedLoRAEngine:
         self.pending_experiences.clear()
         self._save_pending()
         self._save_state()
-        return {"status": "consolidated", "loss": loss, "gate_score": comb_score}
+        return {"status": "consolidated", **loss_info, "gate_score": comb_score}
 
     @torch.no_grad()
     def generate(self, prompt: str, max_new_tokens: int = 64) -> str:
