@@ -1,12 +1,23 @@
+import json
 import os
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 import torch
-from peft import LoraConfig, get_peft_model
+import transformers
+from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from .config import NestedLoRAConfig
 from .regression_gate import RegressionGate
 from .replay_buffer import ReplayBuffer
+
+
+def _dtype_kwarg(dtype: torch.dtype) -> Dict[str, torch.dtype]:
+    """Use `dtype` on transformers>=4.56 and `torch_dtype` on older releases."""
+    import re
+    m = re.match(r"(\d+)\.(\d+)", transformers.__version__)
+    major, minor = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    key = "dtype" if (major, minor) >= (4, 56) else "torch_dtype"
+    return {key: dtype}
 
 
 class NestedLoRAEngine:
@@ -18,23 +29,30 @@ class NestedLoRAEngine:
         self.device = config.device if torch.cuda.is_available() else "cpu"
 
         os.makedirs(config.workspace_dir, exist_ok=True)
+        self.pending_path = os.path.join(config.workspace_dir, "pending_experiences.jsonl")
+        self.state_path = os.path.join(config.workspace_dir, "engine_state.json")
+
         self.replay_buffer = ReplayBuffer(
             filepath=os.path.join(config.workspace_dir, "replay_buffer.jsonl"),
             max_size=config.replay_buffer_max_size,
         )
-        self.pending_experiences: List[Dict[str, str]] = []
+        self.pending_experiences: List[Dict[str, str]] = self._load_pending()
 
         self.tokenizer = AutoTokenizer.from_pretrained(config.base_model_name)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
+        # Align regression gate prompt formatting with training and generation.
+        if self.gate.format_prompt is None:
+            self.gate.format_prompt = self._format_prompt
+
+        dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
         base_model = AutoModelForCausalLM.from_pretrained(
             config.base_model_name,
-            torch_dtype=torch.bfloat16 if self.device == "cuda" else torch.float32,
+            **_dtype_kwarg(dtype),
         ).to(self.device)
 
-        # Initialize Fast LoRA as the primary adapter
-        fast_cfg = LoraConfig(
+        self._fast_cfg = LoraConfig(
             r=config.fast_r,
             lora_alpha=config.fast_alpha,
             target_modules=config.target_modules,
@@ -42,10 +60,7 @@ class NestedLoRAEngine:
             bias="none",
             task_type="CAUSAL_LM",
         )
-        self.model = get_peft_model(base_model, fast_cfg, adapter_name="fast")
-
-        # Add Slow LoRA adapter
-        slow_cfg = LoraConfig(
+        self._slow_cfg = LoraConfig(
             r=config.slow_r,
             lora_alpha=config.slow_alpha,
             target_modules=config.target_modules,
@@ -53,59 +68,226 @@ class NestedLoRAEngine:
             bias="none",
             task_type="CAUSAL_LM",
         )
-        self.model.add_adapter("slow", slow_cfg)
-        self.model.set_adapter("fast")
 
-        # Record baseline score before any updates
-        self.gate.set_baseline(self.model, self.tokenizer, self.device)
-        self._save_checkpoint("fast")
-        self._save_checkpoint("slow")
+        # Resume existing adapter checkpoints if present; otherwise initialize fresh adapters.
+        fast_ckpt = self._find_adapter_checkpoint("fast")
+        slow_ckpt = self._find_adapter_checkpoint("slow")
+
+        if fast_ckpt is not None:
+            self.model = PeftModel.from_pretrained(
+                base_model, fast_ckpt, adapter_name="fast", is_trainable=True
+            )
+        else:
+            self.model = get_peft_model(base_model, self._fast_cfg, adapter_name="fast")
+            self._save_checkpoint("fast")
+
+        if slow_ckpt is not None:
+            self.model.load_adapter(slow_ckpt, adapter_name="slow", is_trainable=True)
+        else:
+            self.model.add_adapter("slow", self._slow_cfg)
+            self._save_checkpoint("slow")
+
+        saved_state = self._load_state()
+        if saved_state.get("baseline_score") is not None:
+            self.gate.baseline_score = float(saved_state["baseline_score"])
+        else:
+            # Always anchor the baseline to the frozen base model.
+            with self.model.disable_adapter():
+                self.gate.set_baseline(self.model, self.tokenizer, self.device)
+
+        active_adapters = saved_state.get("active_adapters")
+        if active_adapters and all(a in self.model.peft_config for a in active_adapters):
+            self._set_active_adapters(active_adapters)
+        elif not config.reset_fast_after_consolidation and saved_state.get("active_adapter") == "combined":
+            ok, _ = self._build_and_check_combined()
+            if not ok:
+                self._set_active_adapters(["slow"])
+        else:
+            self._set_active_adapters(["slow", "fast"] if slow_ckpt is not None else ["fast"])
+
+        self._save_state()
 
     def _adapter_path(self, name: str) -> str:
         return os.path.join(self.config.workspace_dir, f"adapter_{name}")
+
+    def _find_adapter_checkpoint(self, adapter_name: str) -> Optional[str]:
+        base = self._adapter_path(adapter_name)
+        nested = os.path.join(base, adapter_name)
+        for candidate in (nested, base):
+            if os.path.isfile(os.path.join(candidate, "adapter_config.json")):
+                return candidate
+        return None
 
     def _save_checkpoint(self, adapter_name: str) -> None:
         path = self._adapter_path(adapter_name)
         self.model.save_pretrained(path, selected_adapters=[adapter_name])
 
-    def _rollback(self, adapter_name: str) -> None:
-        nested_path = os.path.join(self._adapter_path(adapter_name), adapter_name)
-        path = nested_path if os.path.exists(nested_path) else self._adapter_path(adapter_name)
-        if os.path.exists(path):
+    def _load_pending(self) -> List[Dict[str, str]]:
+        if not os.path.exists(self.pending_path):
+            return []
+        with open(self.pending_path, "r", encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def _save_pending(self) -> None:
+        with open(self.pending_path, "w", encoding="utf-8") as f:
+            for item in self.pending_experiences:
+                f.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    def _load_state(self) -> Dict:
+        if not os.path.exists(self.state_path):
+            return {}
+        with open(self.state_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def _save_state(self) -> None:
+        active = self._get_active_adapters()
+        payload = {
+            "baseline_score": self.gate.baseline_score,
+            "active_adapters": active,
+            "active_adapter": active[0] if len(active) == 1 else "combined_additive",
+        }
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+
+    def _get_active_adapters(self) -> List[str]:
+        base = getattr(self.model, "base_model", None)
+        for obj in (base, self.model):
+            active = getattr(obj, "active_adapters", None)
+            if active:
+                return list(active)
+        single = getattr(self.model, "active_adapter", None)
+        if isinstance(single, list):
+            return list(single)
+        return [single] if isinstance(single, str) else ["fast"]
+
+    def _set_active_adapters(self, adapters: List[str]) -> None:
+        if len(adapters) == 1:
+            self.model.set_adapter(adapters[0])
+        elif hasattr(self.model, "base_model") and hasattr(self.model.base_model, "set_adapter"):
+            self.model.base_model.set_adapter(adapters)
+        else:
+            self.model.set_adapter(adapters)
+
+    def _has_chat_template(self) -> bool:
+        return (
+            self.config.use_chat_template
+            and hasattr(self.tokenizer, "apply_chat_template")
+            and bool(getattr(self.tokenizer, "chat_template", None))
+        )
+
+    def _format_prompt(self, prompt: str) -> str:
+        if self._has_chat_template():
+            return self.tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        return f"User: {prompt}\nAssistant: "
+
+    def _tokenize_sample(self, prompt: str, response: str) -> Dict[str, torch.Tensor]:
+        prompt_text = self._format_prompt(prompt)
+        eos = self.tokenizer.eos_token or ""
+        resp_text = f"{response}{eos}"
+
+        use_special = not self._has_chat_template()
+        prompt_ids = self.tokenizer(prompt_text, add_special_tokens=use_special)["input_ids"]
+        resp_ids = self.tokenizer(resp_text, add_special_tokens=False)["input_ids"]
+        if not resp_ids and self.tokenizer.eos_token_id is not None:
+            resp_ids = [self.tokenizer.eos_token_id]
+
+        max_len = self.config.max_seq_length
+        # Keep the full response whenever possible so answer tokens are never dropped.
+        if len(prompt_ids) + len(resp_ids) > max_len:
+            keep_prompt = max(1, max_len - len(resp_ids))
+            prompt_ids = prompt_ids[-keep_prompt:]
+            if len(prompt_ids) + len(resp_ids) > max_len:
+                resp_ids = resp_ids[: max_len - len(prompt_ids)]
+
+        input_ids = prompt_ids + resp_ids
+        labels = [-100] * len(prompt_ids) + resp_ids
+        return {
+            "input_ids": torch.tensor([input_ids], dtype=torch.long, device=self.device),
+            "attention_mask": torch.ones((1, len(input_ids)), dtype=torch.long, device=self.device),
+            "labels": torch.tensor([labels], dtype=torch.long, device=self.device),
+        }
+
+    def _rollback(self, adapter_name: str, restore_adapters: Optional[List[str]] = None) -> None:
+        path = self._find_adapter_checkpoint(adapter_name)
+        if path is not None:
             fallback = "slow" if adapter_name == "fast" else "fast"
             self.model.set_adapter(fallback)
             self.model.delete_adapter(adapter_name)
             self.model.load_adapter(path, adapter_name=adapter_name, is_trainable=True)
-            self.model.set_adapter(adapter_name)
+        target = restore_adapters if restore_adapters is not None else [adapter_name]
+        valid = [a for a in target if a in self.model.peft_config]
+        if valid:
+            self._set_active_adapters(valid)
+
+    def _reset_adapter(self, adapter_name: str, lora_cfg: LoraConfig) -> None:
+        fallback = "slow" if adapter_name == "fast" else "fast"
+        self.model.set_adapter(fallback)
+        self.model.delete_adapter(adapter_name)
+        self.model.add_adapter(adapter_name, lora_cfg)
+        self._save_checkpoint(adapter_name)
+
+    def _build_and_check_combined(self) -> Tuple[bool, float]:
+        if "combined" in self.model.peft_config:
+            self.model.set_adapter("slow")
+            self.model.delete_adapter("combined")
+
+        comb_type = "linear" if self.config.fast_r == self.config.slow_r else "svd"
+        orig_dtype = next(self.model.parameters()).dtype
+        casted_for_svd = comb_type == "svd" and orig_dtype == torch.bfloat16
+        try:
+            if casted_for_svd:
+                self.model.to(torch.float32)
+            self.model.add_weighted_adapter(
+                adapters=["slow", "fast"],
+                weights=[0.7, 0.3],
+                adapter_name="combined",
+                combination_type=comb_type,
+            )
+        finally:
+            if casted_for_svd:
+                self.model.to(orig_dtype)
+
+        self.model.set_adapter("combined")
+        approved, score = self.gate.check(self.model, self.tokenizer, self.device)
+        if not approved:
+            self.model.set_adapter("slow")
+            self.model.delete_adapter("combined")
+        return approved, score
 
     def _train_step(
-        self, adapter_name: str, samples: List[Dict[str, str]], lr: float, epochs: int = 1
+        self,
+        adapter_name: str,
+        samples: List[Dict[str, str]],
+        lr: float,
+        epochs: int = 1,
+        active_adapters: Optional[List[str]] = None,
     ) -> float:
-        self.model.set_adapter(adapter_name)
+        targets = active_adapters if active_adapters is not None else [adapter_name]
+        self._set_active_adapters(targets)
         self.model.train()
 
-        # Train only the target adapter parameters
+        # Train only the target adapter parameters while keeping base and other adapters frozen.
         for name, param in self.model.named_parameters():
             param.requires_grad = f".{adapter_name}." in name
 
-        optimizer = torch.optim.AdamW(
-            [p for p in self.model.parameters() if p.requires_grad], lr=lr
-        )
+        trainable = [p for p in self.model.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(trainable, lr=lr)
 
         total_loss = 0.0
         steps = 0
         for _ in range(epochs):
             for sample in samples:
-                text = f"User: {sample['prompt']}\nAssistant: {sample['response']}"
-                inputs = self.tokenizer(
-                    text, return_tensors="pt", truncation=True, max_length=512
-                ).to(self.device)
-                outputs = self.model(**inputs, labels=inputs["input_ids"])
+                batch = self._tokenize_sample(sample["prompt"], sample["response"])
+                outputs = self.model(**batch)
                 loss = outputs.loss
 
                 optimizer.zero_grad()
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 optimizer.step()
 
                 total_loss += loss.item()
@@ -113,24 +295,37 @@ class NestedLoRAEngine:
 
         return total_loss / max(1, steps)
 
-    def learn_fast(self, samples: List[Dict[str, str]], epochs: int = 2) -> Dict:
-        """Rapid learning on new daily interactions (Fast LoRA only)."""
-        loss = self._train_step("fast", samples, lr=self.config.fast_lr, epochs=epochs)
+    def learn_fast(self, samples: List[Dict[str, str]], epochs: int = 6) -> Dict:
+        """Rapid learning on new daily interactions (Fast LoRA on top of frozen Slow LoRA)."""
+        prev_active = self._get_active_adapters()
+        wake_adapters = ["slow", "fast"] if "slow" in self.model.peft_config else ["fast"]
+
+        loss = self._train_step(
+            "fast",
+            samples,
+            lr=self.config.fast_lr,
+            epochs=epochs,
+            active_adapters=wake_adapters,
+        )
         approved, score = self.gate.check(self.model, self.tokenizer, self.device)
 
         if approved:
             self._save_checkpoint("fast")
             self.pending_experiences.extend(samples)
+            self._save_pending()
+            self._save_state()
             return {"status": "approved", "loss": loss, "gate_score": score}
-        else:
-            self._rollback("fast")
-            return {"status": "rolled_back", "loss": loss, "gate_score": score}
 
-    def sleep_consolidate(self, epochs: int = 2) -> Dict:
+        self._rollback("fast", restore_adapters=prev_active)
+        self._save_state()
+        return {"status": "rolled_back", "loss": loss, "gate_score": score}
+
+    def sleep_consolidate(self, epochs: int = 6) -> Dict:
         """Sleep cycle: consolidate experiences into Slow LoRA with Replay Buffer."""
         if not self.pending_experiences:
             return {"status": "skipped", "reason": "No new experiences"}
 
+        prev_active = self._get_active_adapters()
         num_replay = max(
             1, int(len(self.pending_experiences) * self.config.replay_ratio)
         )
@@ -138,38 +333,55 @@ class NestedLoRAEngine:
         combined_data = self.pending_experiences + replay_samples
 
         loss = self._train_step(
-            "slow", combined_data, lr=self.config.slow_lr, epochs=epochs
+            "slow",
+            combined_data,
+            lr=self.config.slow_lr,
+            epochs=epochs,
+            active_adapters=["slow"],
         )
         approved, score = self.gate.check(self.model, self.tokenizer, self.device)
 
-        if approved:
+        if not approved:
+            self._rollback("slow", restore_adapters=prev_active)
+            self._save_state()
+            return {"status": "rolled_back", "stage": "slow", "loss": loss, "gate_score": score}
+
+        if self.config.reset_fast_after_consolidation:
             self._save_checkpoint("slow")
             self.replay_buffer.add(self.pending_experiences)
             self.pending_experiences.clear()
-
-            # Build combined adapter (Slow + Fast) for inference
-            if "combined" in self.model.peft_config:
-                self.model.set_adapter("slow")
-                self.model.delete_adapter("combined")
-
-            comb_type = "linear" if self.config.fast_r == self.config.slow_r else "svd"
-            self.model.add_weighted_adapter(
-                adapters=["slow", "fast"],
-                weights=[0.7, 0.3],
-                adapter_name="combined",
-                combination_type=comb_type,
-            )
-            self.model.set_adapter("combined")
+            self._save_pending()
+            self._reset_adapter("fast", self._fast_cfg)
+            self._set_active_adapters(["slow"])
+            self._save_state()
             return {"status": "consolidated", "loss": loss, "gate_score": score}
-        else:
-            self._rollback("slow")
-            return {"status": "rolled_back", "loss": loss, "gate_score": score}
+
+        comb_approved, comb_score = self._build_and_check_combined()
+        if not comb_approved:
+            self._rollback("slow", restore_adapters=prev_active)
+            self._save_state()
+            return {
+                "status": "rolled_back",
+                "stage": "combined",
+                "loss": loss,
+                "gate_score": comb_score,
+            }
+
+        self._save_checkpoint("slow")
+        self.replay_buffer.add(self.pending_experiences)
+        self.pending_experiences.clear()
+        self._save_pending()
+        self._save_state()
+        return {"status": "consolidated", "loss": loss, "gate_score": comb_score}
 
     @torch.no_grad()
     def generate(self, prompt: str, max_new_tokens: int = 64) -> str:
         self.model.eval()
-        formatted = f"User: {prompt}\nAssistant:"
-        inputs = self.tokenizer(formatted, return_tensors="pt").to(self.device)
+        formatted = self._format_prompt(prompt)
+        use_special = not self._has_chat_template()
+        inputs = self.tokenizer(
+            formatted, return_tensors="pt", add_special_tokens=use_special
+        ).to(self.device)
         outputs = self.model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,

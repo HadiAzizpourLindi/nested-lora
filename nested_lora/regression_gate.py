@@ -1,24 +1,47 @@
-from typing import Dict, List, Optional, Tuple
+import re
+from typing import Callable, Dict, List, Optional, Tuple
 import torch
 
 
 class RegressionGate:
     """Automated evaluation gate to prevent degradation of core skills."""
 
-    def __init__(self, eval_suite: List[Dict[str, str]], max_allowed_drop: float = 0.05):
+    def __init__(
+        self,
+        eval_suite: List[Dict[str, str]],
+        max_allowed_drop: float = 0.05,
+        format_prompt: Optional[Callable[[str], str]] = None,
+        match_mode: str = "word_boundary",
+    ):
         """
         eval_suite: List of dicts with 'prompt' and 'expected_substring' keys.
+        format_prompt: Optional formatter aligning gate prompts with engine training/inference format.
+        match_mode: 'word_boundary' (default, avoids '4' matching '42') or 'substring'.
         """
         self.eval_suite = eval_suite
         self.max_allowed_drop = max_allowed_drop
+        self.format_prompt = format_prompt
+        self.match_mode = match_mode
         self.baseline_score: Optional[float] = None
+
+    @staticmethod
+    def _matches(expected: str, generated: str, mode: str) -> bool:
+        if mode == "substring":
+            return expected.lower() in generated.lower()
+        pattern = r"(?<!\w)" + re.escape(expected) + r"(?!\w)"
+        return re.search(pattern, generated, re.IGNORECASE) is not None
 
     @torch.no_grad()
     def evaluate(self, model, tokenizer, device: str = "cuda") -> float:
         model.eval()
         passed = 0
         for case in self.eval_suite:
-            inputs = tokenizer(case["prompt"], return_tensors="pt").to(device)
+            prompt = (
+                self.format_prompt(case["prompt"])
+                if self.format_prompt is not None
+                else case["prompt"]
+            )
+            inputs = tokenizer(prompt, return_tensors="pt").to(device)
             outputs = model.generate(
                 **inputs,
                 max_new_tokens=32,
@@ -28,7 +51,8 @@ class RegressionGate:
             generated = tokenizer.decode(
                 outputs[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True
             )
-            if case["expected_substring"].lower() in generated.lower():
+            mode = case.get("match_mode", self.match_mode)
+            if self._matches(case["expected_substring"], generated, mode):
                 passed += 1
 
         score = passed / max(1, len(self.eval_suite))
