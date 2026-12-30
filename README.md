@@ -94,7 +94,21 @@ Same environment (`21/21` tests passed; `use_reentrant` PyTorch warnings: **`8 �
 | **FP16** (`load_in_4bit=False`) | 30.34s | 3208.7 MB | 3916.2 MB | `approved` (`0.75`) | `consolidated` (**`1.00`**) | **`0.75` / `1.00`** | **1.00** | `0.0 → 1.0` | `ok` (`934760c`)\* |
 | **4-bit QLoRA** (`NF4`, `gc=True`) | 6.18s | **1749.1 MB** | **2158.2 MB (−45%)** | `approved` (`0.75`) | `consolidated` (**`1.00`**) | **`0.75` / `1.00`** | **1.00** | `0.0 → 1.0` | `ok` |
 
-\*On `d9ca3ce`, FP16 `svd_diag` (`_build_and_check_combined()` with `combination_type="svd"`) hit `OutOfMemoryError` (`14.21 GiB`). After `934760c` (`torch.no_grad()` + LoRA-only `float32` cast), a focused Tesla T4 check (`nestedlora-v0-3-fp16-svd-check`, `22/22` tests passed) confirmed `ok: true` (`approved: true`, `score: 1.0`, `base_dtype: float16 → float16`), though PEFT's full MLP SVD still peaked at `14140.6 MB` (`13872.4 MB` retained, `124.97s`). Default `reset_fast_after_consolidation=True` never calls this path; exact low-rank QR-SVD is planned for `v0.3.1`.
+\*On `d9ca3ce`, FP16 `svd_diag` (`_build_and_check_combined()` with `combination_type="svd"`) hit `OutOfMemoryError` (`14.21 GiB`). After `934760c`, a Tesla T4 check (`nestedlora-v0-3-fp16-svd-check`, `22/22` tests passed) confirmed `ok: true` (`score: 1.0`), peaking at `14140.6 MB` (`13872.4 MB` retained, `124.97s`). Fixed in `v0.3.1` via exact low-rank QR-SVD below.
+
+### v0.3.1 Exact Low-Rank QR-SVD (`Qwen/Qwen2.5-1.5B-Instruct`, Kaggle Tesla T4, commit `39f5764`)
+
+Environment: `torch 2.11.0+cu130`, `transformers 5.20.2`, `peft 0.21.2`, `bitsandbytes 0.51.0` (`23/23` tests passed; `196` Attention+MLP modules; CPU max reconstruction error vs full truncated SVD on `0.5B`: **`4e-7`** in `0.873s`, `0` leaked storage tensors):
+
+| Mode | SVD Time | Build + Gate Time | `peak_svd_only_mb` | `mem_after_svd_mb` | `combined_mb` | Leaked Tensors | `score` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`v0.3.0` FP16** (PEFT full SVD, `934760c`) | — | `124.97s` | `14140.6 MB` | `13872.4 MB` | — | — | `1.00` |
+| **`v0.3.1` FP16** (QR-SVD, `39f5764`) | **`0.834s`** | **`1.086s` (−99.1%)** | **`3335.6 MB` (−76.4%)** | **`3328.0 MB` (−76.0%)** | `73.86 MB` | **`0`** | **`1.00`** |
+| **`v0.3.1` 4-bit QLoRA** (QR-SVD, `39f5764`)\* | **`0.802s`** | **`1.220s`** | `4658.3 MB`\* | **`1919.6 MB`** | `73.86 MB` | **`0`** | **`1.00`** |
+
+\*In the sequential notebook, `qlora4bit` started before Python freed leftover FP16 allocations (`mem_pre_svd_mb=4658.3 MB`); `torch.cuda.empty_cache()` after QR-SVD brought `mem_after_svd_mb` down to `1919.6 MB` (`~1846 MB` base/LoRA + `73.86 MB` `combined`).
+
+> **Persian QA Check (`Qwen/Qwen2.5-0.5B-Instruct`, CPU):** `SalienceScorer` filtered `4/4` noise/duplicate items (incl. `سلام`, `باشه مرسی`, injection, duplicate Persian fact). Both `d1_fast` and `d2_fast` dropped `core_tests` from `0.8333` (`5/6`; base missed `پایتخت ایران`) to `0.50` and were safely rolled back by `RegressionGate` (`final_core=0.8333`), pointing to `fast_lr=3e-4` cross-lingual interference on weak-Persian `0.5B` (lower `fast_lr` / `1.5B+` testing recommended).
 
 ## Roadmap
 
