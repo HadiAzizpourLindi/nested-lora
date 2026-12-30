@@ -302,36 +302,124 @@ class NestedLoRAEngine:
         self.model.add_adapter(adapter_name, lora_cfg)
         self._save_checkpoint(adapter_name)
 
+    def _find_qr_svd_modules(self, adapters: List[str]) -> Optional[List[torch.nn.Module]]:
+        """Return LoRA modules eligible for exact low-rank QR-SVD, or None to trigger fallback."""
+        modules: List[torch.nn.Module] = []
+        for module in self.model.modules():
+            lora_a = getattr(module, "lora_A", None)
+            lora_b = getattr(module, "lora_B", None)
+            scaling = getattr(module, "scaling", None)
+            if lora_a is None or lora_b is None or scaling is None:
+                continue
+            if not all(a in lora_a and a in lora_b and a in scaling for a in adapters):
+                continue
+            if getattr(module, "fan_in_fan_out", False):
+                return None
+            use_dora = getattr(module, "use_dora", {}) or {}
+            if any(use_dora.get(a, False) for a in adapters):
+                return None
+            modules.append(module)
+        return modules if modules else None
+
+    @torch.no_grad()
+    def _combine_adapters_qr_svd(
+        self,
+        adapters: List[str],
+        weights: List[float],
+        adapter_name: str,
+        modules: List[torch.nn.Module],
+    ) -> None:
+        """Exact low-rank QR-SVD combination avoiding full d_out x d_in SVD matrices and view leaks."""
+        comb_r = max(self.config.fast_r, self.config.slow_r)
+        comb_cfg = LoraConfig(
+            r=comb_r,
+            lora_alpha=comb_r,
+            target_modules=self.config.target_modules,
+            lora_dropout=0.0,
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        self.model.add_adapter(adapter_name, comb_cfg)
+
+        for module in modules:
+            b_parts = []
+            a_parts = []
+            ref_dtype = module.lora_A[adapters[0]].weight.dtype
+            for adapter, weight in zip(adapters, weights):
+                scale = float(module.scaling[adapter])
+                a_w = module.lora_A[adapter].weight.detach().float()
+                b_w = module.lora_B[adapter].weight.detach().float()
+                b_parts.append(b_w * (weight * scale))
+                a_parts.append(a_w)
+
+            b_cat = torch.cat(b_parts, dim=1)          # (d_out, k)
+            a_cat_t = torch.cat(a_parts, dim=0).t()    # (d_in, k)
+            q_b, r_b = torch.linalg.qr(b_cat, mode="reduced")
+            q_a, r_a = torch.linalg.qr(a_cat_t, mode="reduced")
+
+            core = r_b @ r_a.t()                       # (k_b, k_a), e.g. 24x24
+            u_m, s_vals, vh_m = torch.linalg.svd(core, full_matrices=False)
+            actual_r = min(comb_r, s_vals.shape[0])
+            sqrt_s = torch.sqrt(s_vals[:actual_r].clamp_min(0.0))
+
+            b_c = (q_b @ (u_m[:, :actual_r] * sqrt_s.unsqueeze(0))).contiguous()
+            a_c = ((vh_m[:actual_r, :] * sqrt_s.unsqueeze(1)) @ q_a.t()).contiguous()
+
+            comb_scale = float(module.scaling[adapter_name])
+            if comb_scale != 1.0 and comb_scale != 0.0:
+                b_c = b_c / comb_scale
+
+            a_dst = module.lora_A[adapter_name].weight
+            b_dst = module.lora_B[adapter_name].weight
+            if a_dst.dtype != ref_dtype:
+                a_dst.data = a_dst.data.to(ref_dtype)
+            if b_dst.dtype != ref_dtype:
+                b_dst.data = b_dst.data.to(ref_dtype)
+            a_dst.data.zero_()
+            b_dst.data.zero_()
+            b_dst.data[:, :actual_r].copy_(b_c.to(device=b_dst.device, dtype=b_dst.dtype))
+            a_dst.data[:actual_r, :].copy_(a_c.to(device=a_dst.device, dtype=a_dst.dtype))
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     def _build_and_check_combined(self) -> Tuple[bool, float]:
         if "combined" in self.model.peft_config:
             self.model.set_adapter("slow")
             self.model.delete_adapter("combined")
 
+        adapters = ["slow", "fast"]
+        weights = [0.7, 0.3]
         comb_type = "linear" if self.config.fast_r == self.config.slow_r else "svd"
-        saved_dtypes: Dict[str, torch.dtype] = {}
-        try:
-            with torch.no_grad():
-                if (not self.config.load_in_4bit) and comb_type == "svd":
+        qr_modules = self._find_qr_svd_modules(adapters) if comb_type == "svd" else None
+
+        if qr_modules is not None:
+            self._combine_adapters_qr_svd(adapters, weights, "combined", qr_modules)
+        else:
+            saved_dtypes: Dict[str, torch.dtype] = {}
+            try:
+                with torch.no_grad():
+                    if (not self.config.load_in_4bit) and comb_type == "svd":
+                        for name, param in self.model.named_parameters():
+                            if "lora_" in name and param.dtype in (torch.bfloat16, torch.float16):
+                                saved_dtypes[name] = param.dtype
+                                param.data = param.data.to(torch.float32)
+                    self.model.add_weighted_adapter(
+                        adapters=adapters,
+                        weights=weights,
+                        adapter_name="combined",
+                        combination_type=comb_type,
+                    )
+            finally:
+                if saved_dtypes:
+                    restore_dtype = next(iter(saved_dtypes.values()))
                     for name, param in self.model.named_parameters():
-                        if "lora_" in name and param.dtype in (torch.bfloat16, torch.float16):
-                            saved_dtypes[name] = param.dtype
-                            param.data = param.data.to(torch.float32)
-                self.model.add_weighted_adapter(
-                    adapters=["slow", "fast"],
-                    weights=[0.7, 0.3],
-                    adapter_name="combined",
-                    combination_type=comb_type,
-                )
-        finally:
-            if saved_dtypes:
-                restore_dtype = next(iter(saved_dtypes.values()))
-                for name, param in self.model.named_parameters():
-                    if name in saved_dtypes:
-                        param.data = param.data.to(saved_dtypes[name])
-                    elif "lora_" in name and ".combined." in name and param.dtype != restore_dtype:
-                        param.data = param.data.to(restore_dtype)
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+                        if name in saved_dtypes:
+                            param.data = param.data.to(saved_dtypes[name])
+                        elif "lora_" in name and ".combined." in name and param.dtype != restore_dtype:
+                            param.data = param.data.to(restore_dtype)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
         self.model.set_adapter("combined")
         approved, score = self.gate.check(self.model, self.tokenizer, self.device)

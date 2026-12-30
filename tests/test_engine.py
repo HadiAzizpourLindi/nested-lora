@@ -530,12 +530,12 @@ def test_engine_default_epochs_cosine_lr_and_shuffle(tmp_path, monkeypatch):
     assert created_schedulers[0].eta_min == pytest.approx(cfg.slow_lr * 0.1)
 
 
-def test_build_and_check_combined_no_grad_and_lora_only_cast(tmp_path, monkeypatch):
+def test_build_and_check_combined_qr_svd_accuracy_and_dtypes(tmp_path, monkeypatch):
     _patch_tiny_model(monkeypatch)
     gate = RegressionGate(eval_suite=[{"prompt": "p", "expected_substring": ""}], match_mode="substring")
     cfg = NestedLoRAConfig(
         base_model_name="tiny",
-        workspace_dir=str(tmp_path / "ws_svd"),
+        workspace_dir=str(tmp_path / "ws_qr_svd"),
         fast_r=2,
         fast_alpha=4,
         slow_r=4,
@@ -545,8 +545,78 @@ def test_build_and_check_combined_no_grad_and_lora_only_cast(tmp_path, monkeypat
     )
     engine = NestedLoRAEngine(cfg, gate)
 
-    # Convert base weights and LoRA weights to float16 to simulate FP16 GPU mode
+    # Populate both slow and fast adapters deterministically in float32 first to compute reference SVD
+    torch.manual_seed(7)
+    modules = engine._find_qr_svd_modules(["slow", "fast"])
+    assert modules is not None and len(modules) > 0
+    expected_deltas = []
+    for mod in modules:
+        for name in ("slow", "fast"):
+            mod.lora_A[name].weight.data.normal_(0, 0.2)
+            mod.lora_B[name].weight.data.normal_(0, 0.2)
+        full_delta = (
+            0.7 * float(mod.scaling["slow"]) * (mod.lora_B["slow"].weight.detach().float() @ mod.lora_A["slow"].weight.detach().float())
+            + 0.3 * float(mod.scaling["fast"]) * (mod.lora_B["fast"].weight.detach().float() @ mod.lora_A["fast"].weight.detach().float())
+        )
+        u, s, vh = torch.linalg.svd(full_delta, full_matrices=False)
+        r_keep = max(cfg.fast_r, cfg.slow_r)
+        approx_delta = (u[:, :r_keep] * s[:r_keep].unsqueeze(0)) @ vh[:r_keep, :]
+        expected_deltas.append(approx_delta)
+
+    # Ensure neither model.to() nor PEFT add_weighted_adapter() is called on QR-SVD path
+    monkeypatch.setattr(engine.model, "to", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("model.to() must not be called")))
+    monkeypatch.setattr(engine.model, "add_weighted_adapter", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("add_weighted_adapter() should be bypassed by QR-SVD")))
+    gate.check = lambda model, tok, device="cpu": (True, 1.0)
+
+    approved, score = engine._build_and_check_combined()
+    assert approved is True and score == 1.0
+    for mod, ref_delta in zip(modules, expected_deltas):
+        a_c = mod.lora_A["combined"].weight
+        b_c = mod.lora_B["combined"].weight
+        assert a_c.is_contiguous() and b_c.is_contiguous()
+        assert a_c.untyped_storage().nbytes() == a_c.numel() * a_c.element_size()
+        assert b_c.untyped_storage().nbytes() == b_c.numel() * b_c.element_size()
+        got_delta = float(mod.scaling["combined"]) * (b_c.detach().float() @ a_c.detach().float())
+        assert torch.allclose(got_delta, ref_delta, atol=1e-4, rtol=1e-4)
+
+    # Verify float16 preservation and zero-fast safety
+    engine.model.set_adapter("slow")
+    engine.model.delete_adapter("combined")
+    for mod in modules:
+        mod.lora_A["fast"].weight.data.zero_()
+        mod.lora_B["fast"].weight.data.zero_()
+    for p in engine.model.parameters():
+        p.data = p.data.to(torch.float16)
+
+    base_names = [n for n, p in engine.model.named_parameters() if "lora_" not in n]
+    lora_names = [n for n, p in engine.model.named_parameters() if "lora_" in n]
+    approved2, _ = engine._build_and_check_combined()
+    assert approved2 is True
+    after_params = dict(engine.model.named_parameters())
+    assert {after_params[n].dtype for n in base_names} == {torch.float16}
+    assert {after_params[n].dtype for n in lora_names} == {torch.float16}
+    combined_params = [p for n, p in after_params.items() if "lora_" in n and ".combined." in n]
+    assert combined_params
+    assert {p.dtype for p in combined_params} == {torch.float16}
+    assert all(torch.isfinite(p).all() for p in combined_params)
+
+
+def test_build_and_check_combined_fallback_no_grad_and_lora_only_cast(tmp_path, monkeypatch):
+    _patch_tiny_model(monkeypatch)
+    gate = RegressionGate(eval_suite=[{"prompt": "p", "expected_substring": ""}], match_mode="substring")
+    cfg = NestedLoRAConfig(
+        base_model_name="tiny",
+        workspace_dir=str(tmp_path / "ws_svd_fb"),
+        fast_r=2,
+        fast_alpha=4,
+        slow_r=4,
+        slow_alpha=8,
+        enable_salience_filter=False,
+        device="cpu",
+    )
+    engine = NestedLoRAEngine(cfg, gate)
     engine.model.to(torch.float16)
+
     base_param_names = [
         name for name, p in engine.model.named_parameters() if "lora_" not in name and p.dtype == torch.float16
     ]
@@ -555,11 +625,9 @@ def test_build_and_check_combined_no_grad_and_lora_only_cast(tmp_path, monkeypat
     ]
     assert base_param_names and lora_param_names
 
-    # Ensure model.to() is never called during SVD combination
-    def fail_to(*args, **kwargs):
-        raise AssertionError("model.to() must not be called during _build_and_check_combined()")
-
-    monkeypatch.setattr(engine.model, "to", fail_to)
+    # Force fallback path
+    monkeypatch.setattr(engine, "_find_qr_svd_modules", lambda adapters: None)
+    monkeypatch.setattr(engine.model, "to", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("model.to() must not be called")))
 
     real_add_weighted = engine.model.add_weighted_adapter
     observed = {}
@@ -575,8 +643,7 @@ def test_build_and_check_combined_no_grad_and_lora_only_cast(tmp_path, monkeypat
     gate.check = lambda model, tok, device="cpu": (True, 1.0)
 
     approved, score = engine._build_and_check_combined()
-    assert approved is True
-    assert score == 1.0
+    assert approved is True and score == 1.0
     assert observed["grad_enabled"] is False
     assert observed["base_dtypes"] == {torch.float16}
     assert observed["lora_dtypes"] == {torch.float32}
@@ -588,5 +655,6 @@ def test_build_and_check_combined_no_grad_and_lora_only_cast(tmp_path, monkeypat
         p.dtype for n, p in after_params.items() if "lora_" in n and ".combined." in n
     }
     assert combined_lora_dtypes == {torch.float16}
+
 
 
