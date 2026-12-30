@@ -1,5 +1,8 @@
+import inspect
 import json
+import math
 import os
+import random
 from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn.functional as F
@@ -38,7 +41,13 @@ def _load_base_model(config: NestedLoRAConfig, device: str):
             **_dtype_kwarg(dtype),
         ).to(device)
         if config.gradient_checkpointing:
-            model.gradient_checkpointing_enable()
+            sig = inspect.signature(model.gradient_checkpointing_enable)
+            if "gradient_checkpointing_kwargs" in sig.parameters:
+                model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
+            else:
+                model.gradient_checkpointing_enable()
         return model
 
     if not str(device).startswith("cuda") or not torch.cuda.is_available():
@@ -64,9 +73,12 @@ def _load_base_model(config: NestedLoRAConfig, device: str):
         device_map={"": 0},
         **_dtype_kwarg(dtype),
     )
-    model = prepare_model_for_kbit_training(
-        model, use_gradient_checkpointing=config.gradient_checkpointing
-    )
+    prep_kwargs = {"use_gradient_checkpointing": config.gradient_checkpointing}
+    if config.gradient_checkpointing:
+        prep_sig = inspect.signature(prepare_model_for_kbit_training)
+        if "gradient_checkpointing_kwargs" in prep_sig.parameters:
+            prep_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+    model = prepare_model_for_kbit_training(model, **prep_kwargs)
     return model
 
 
@@ -296,24 +308,30 @@ class NestedLoRAEngine:
             self.model.delete_adapter("combined")
 
         comb_type = "linear" if self.config.fast_r == self.config.slow_r else "svd"
-        orig_dtype = next(self.model.parameters()).dtype
-        casted_for_svd = (
-            (not self.config.load_in_4bit)
-            and comb_type == "svd"
-            and orig_dtype in (torch.bfloat16, torch.float16)
-        )
+        saved_dtypes: Dict[str, torch.dtype] = {}
         try:
-            if casted_for_svd:
-                self.model.to(torch.float32)
-            self.model.add_weighted_adapter(
-                adapters=["slow", "fast"],
-                weights=[0.7, 0.3],
-                adapter_name="combined",
-                combination_type=comb_type,
-            )
+            with torch.no_grad():
+                if (not self.config.load_in_4bit) and comb_type == "svd":
+                    for name, param in self.model.named_parameters():
+                        if "lora_" in name and param.dtype in (torch.bfloat16, torch.float16):
+                            saved_dtypes[name] = param.dtype
+                            param.data = param.data.to(torch.float32)
+                self.model.add_weighted_adapter(
+                    adapters=["slow", "fast"],
+                    weights=[0.7, 0.3],
+                    adapter_name="combined",
+                    combination_type=comb_type,
+                )
         finally:
-            if casted_for_svd:
-                self.model.to(orig_dtype)
+            if saved_dtypes:
+                restore_dtype = next(iter(saved_dtypes.values()))
+                for name, param in self.model.named_parameters():
+                    if name in saved_dtypes:
+                        param.data = param.data.to(saved_dtypes[name])
+                    elif "lora_" in name and ".combined." in name and param.dtype != restore_dtype:
+                        param.data = param.data.to(restore_dtype)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         self.model.set_adapter("combined")
         approved, score = self.gate.check(self.model, self.tokenizer, self.device)
@@ -350,7 +368,7 @@ class NestedLoRAEngine:
 
         log_p_cur = F.log_softmax(shift_cur[mask], dim=-1)
         p_ref = F.softmax(shift_ref[mask], dim=-1)
-        return F.kl_div(log_p_cur, p_ref, reduction="batchmean")
+        return F.kl_div(log_p_cur, p_ref, reduction="batchmean").clamp_min(0.0)
 
     def _train_loop(
         self,
@@ -360,6 +378,7 @@ class NestedLoRAEngine:
         epochs: int = 1,
         active_adapters: Optional[List[str]] = None,
         kl_weight: float = 0.0,
+        kl_mask: Optional[List[bool]] = None,
     ) -> Dict[str, float]:
         targets = active_adapters if active_adapters is not None else [adapter_name]
         self._set_active_adapters(targets)
@@ -371,16 +390,30 @@ class NestedLoRAEngine:
 
         trainable = [p for p in self.model.parameters() if p.requires_grad]
         optimizer = torch.optim.AdamW(trainable, lr=lr)
+        total_steps = max(0, epochs * len(samples))
+        scheduler = (
+            torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=total_steps, eta_min=lr * 0.1
+            )
+            if self.config.use_cosine_lr and total_steps > 1
+            else None
+        )
 
         total_loss = 0.0
         total_ce = 0.0
         total_kl = 0.0
         steps = 0
+        kl_steps = 0
+        indices = list(range(len(samples)))
         for _ in range(epochs):
-            for sample in samples:
+            if self.config.shuffle_per_epoch and len(indices) > 1:
+                random.shuffle(indices)
+            for idx in indices:
+                sample = samples[idx]
+                apply_kl = kl_weight > 0.0 and (kl_mask is None or kl_mask[idx])
                 batch = self._tokenize_sample(sample["prompt"], sample["response"])
                 ref_logits = None
-                if kl_weight > 0.0:
+                if apply_kl:
                     with torch.no_grad():
                         was_training = self.model.training
                         self.model.eval()
@@ -399,25 +432,27 @@ class NestedLoRAEngine:
                 if ref_logits is not None:
                     kl_loss = self._compute_kl_loss(outputs.logits, ref_logits, batch["labels"])
                     loss = ce_loss + kl_weight * kl_loss
+                    total_kl += kl_loss.item()
+                    kl_steps += 1
                 else:
-                    kl_loss = torch.tensor(0.0, device=ce_loss.device)
                     loss = ce_loss
 
                 optimizer.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 optimizer.step()
+                if scheduler is not None:
+                    scheduler.step()
 
                 total_loss += loss.item()
                 total_ce += ce_loss.item()
-                total_kl += kl_loss.item()
                 steps += 1
 
         denom = max(1, steps)
         return {
             "loss": total_loss / denom,
             "ce_loss": total_ce / denom,
-            "kl_loss": total_kl / denom,
+            "kl_loss": total_kl / kl_steps if kl_steps > 0 else 0.0,
         }
 
     def _train_step(
@@ -436,8 +471,9 @@ class NestedLoRAEngine:
             active_adapters=active_adapters,
         )["loss"]
 
-    def learn_fast(self, samples: List[Dict[str, str]], epochs: int = 6) -> Dict:
+    def learn_fast(self, samples: List[Dict[str, str]], epochs: Optional[int] = None) -> Dict:
         """Rapid learning on new daily interactions (Fast LoRA on top of frozen Slow LoRA)."""
+        eff_epochs = self.config.fast_epochs if epochs is None else epochs
         prev_active = self._get_active_adapters()
         wake_adapters = ["slow", "fast"] if "slow" in self.model.peft_config else ["fast"]
 
@@ -467,7 +503,7 @@ class NestedLoRAEngine:
             "fast",
             accepted_samples,
             lr=self.config.fast_lr,
-            epochs=epochs,
+            epochs=eff_epochs,
             active_adapters=wake_adapters,
         )
         loss = metrics["loss"]
@@ -489,16 +525,20 @@ class NestedLoRAEngine:
         self._save_state()
         return {"status": "rolled_back", "loss": loss, "gate_score": score, **extra}
 
-    def sleep_consolidate(self, epochs: int = 6) -> Dict:
+    def sleep_consolidate(self, epochs: Optional[int] = None) -> Dict:
         """Sleep cycle: consolidate experiences into Slow LoRA with Replay Buffer and optional KL penalty."""
         if not self.pending_experiences:
             return {"status": "skipped", "reason": "No new experiences"}
         if self.config.kl_reference not in ("base", "none"):
             raise ValueError(f"Unsupported kl_reference: {self.config.kl_reference!r}")
+        if self.config.kl_apply_to not in ("all", "replay_only"):
+            raise ValueError(f"Unsupported kl_apply_to: {self.config.kl_apply_to!r}")
 
+        eff_epochs = self.config.sleep_epochs if epochs is None else epochs
         prev_active = self._get_active_adapters()
         num_replay = max(
-            1, int(len(self.pending_experiences) * self.config.replay_ratio)
+            self.config.min_replay_samples,
+            math.ceil(len(self.pending_experiences) * self.config.replay_ratio),
         )
         replay_samples = self.replay_buffer.sample(num_replay)
         combined_data = self.pending_experiences + replay_samples
@@ -506,18 +546,25 @@ class NestedLoRAEngine:
         effective_kl_weight = (
             self.config.kl_weight if self.config.kl_reference == "base" else 0.0
         )
+        kl_mask = (
+            ([False] * len(self.pending_experiences) + [True] * len(replay_samples))
+            if self.config.kl_apply_to == "replay_only"
+            else None
+        )
         metrics = self._train_loop(
             "slow",
             combined_data,
             lr=self.config.slow_lr,
-            epochs=epochs,
+            epochs=eff_epochs,
             active_adapters=["slow"],
             kl_weight=effective_kl_weight,
+            kl_mask=kl_mask,
         )
         loss_info = {
             "loss": metrics["loss"],
             "ce_loss": metrics["ce_loss"],
             "kl_loss": metrics["kl_loss"],
+            "replay_used": len(replay_samples),
         }
         approved, score = self.gate.check(self.model, self.tokenizer, self.device)
 

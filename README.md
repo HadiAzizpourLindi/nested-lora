@@ -6,7 +6,7 @@ Instead of naive online fine-tuning (which causes catastrophic forgetting), `Nes
 
 - **Salience Scorer:** Filters trivial chatter, duplicates, and prompt-injection patterns before fast updates, optionally modulated by model surprise (response cross-entropy loss).
 - **Fast LoRA (Hippocampus):** Rapidly absorbs new daily facts and user interactions on top of frozen Slow LoRA weights.
-- **Slow LoRA (Neocortex):** Consolidates verified knowledge during offline `sleep_consolidate()` cycles using a persistent **Replay Buffer** (Reservoir Sampling) and **KL-Divergence regularization** anchored to the frozen base model (zero extra VRAM, default `kl_weight=0.05`).
+- **Slow LoRA (Neocortex):** Consolidates verified knowledge during offline `sleep_consolidate()` cycles using **Attention+MLP** LoRA adapters, a persistent **Replay Buffer** (Reservoir Sampling, `replay_ratio=0.5`, `min_replay_samples=2`), cosine LR scheduling, per-epoch shuffling, and **KL-Divergence regularization** anchored to the frozen base model (zero extra VRAM, default `kl_weight=0.05`, `kl_apply_to="replay_only"`).
 - **Regression Gate:** Automatically evaluates core reasoning/knowledge after every update using prompt-aligned word-boundary matching and rolls back weights if degradation exceeds your threshold.
 
 ## Quickstart
@@ -28,6 +28,8 @@ config = NestedLoRAConfig(
     gradient_checkpointing=True,
 )
 ```
+
+> **Note:** Default `target_modules` targets both attention and MLP projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`), matching Qwen, Llama, Mistral, and Gemma architectures. Override `target_modules` for other model families.
 
 ## Running Tests
 
@@ -61,7 +63,20 @@ pytest -v
 | **`0.05` (default)** | **1.00** | **0.75** | **0.75** | **1.97** | **1.79** |
 | `0.10` | 1.00 | 0.50 | 0.75 | 1.67 | 1.44 |
 
-### GPU Benchmark (`Qwen/Qwen2.5-1.5B-Instruct`, Kaggle Tesla T4 `sm_75`)
+### v0.3 Consolidation Ablation (`sleep_consolidate`, `Qwen/Qwen2.5-0.5B-Instruct`, `kl_weight=0.05`)
+
+Controlled ablation with fixed seed (`42`), `replay_used=2` on Day 2 (`math.ceil` rounding), and 10 `core_tests` (`Shakespeare` and `7` were missed identically by all 6 variants on `0.5B`):
+
+| Variant | `d1_s1` | `d1_final` | `d2_final` | `core` | `r1_loss` | `r2_kl` | Time |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `A_v02_baseline` (ep=6, const LR, no shuffle, `kl=all`) | 0.75 | 0.50 | 1.00 | 0.80 | 0.897 | 1.32 | 214.5s |
+| `B_v03_defaults` (ep=8, cosine, shuffle, `kl=all`) | 0.50 | 0.50 | 0.25 | 0.80 | 0.911 | 1.23 | 243.8s |
+| `C_v03_replay_kl` (B + `kl="replay_only"`) | 0.50 | 0.50 | 0.25 | 0.80 | 0.864 | 2.01 | 194.5s |
+| `D_v03_replay_kl_lr15` (C + `slow_lr=1.5e-4`) | 0.75 | 0.75 | 0.75 | 0.80 | 0.668 | 1.99 | 194.0s |
+| **`E_v03_replay_kl_mlp` (C + Attention+MLP, new default)** | **1.00** | **1.00** | **1.00** | **0.80** | **0.428** | **2.01** | **234.7s** |
+| `F_v03_replay_kl_ep10` (C + `sleep_epochs=10`) | 0.75 | 0.75 | 0.75 | 0.80 | 0.682 | 2.06 | 228.4s |
+
+### v0.2 GPU Benchmark (`Qwen/Qwen2.5-1.5B-Instruct`, Kaggle Tesla T4 `sm_75`)
 
 Environment: `torch 2.11.0+cu130`, `transformers 5.20.2`, `peft 0.21.2`, `bitsandbytes 0.51.0` (`19/19` tests passed; `_resolve_dtype("cuda")` auto-selected `float16`).
 
@@ -69,6 +84,17 @@ Environment: `torch 2.11.0+cu130`, `transformers 5.20.2`, `peft 0.21.2`, `bitsan
 |---|---:|---:|---:|---|---|---|---|---|---|
 | **FP16** (`load_in_4bit=False`) | 27.62s | 3124.1 MB | 3570.7 MB | `rolled_back` (`gate=0.9`) | `skipped` | `0.25` / `0.50` (`kl=0.875`) | **1.00** | `0.0 → 1.0` | `ok` |
 | **4-bit QLoRA** (`NF4`, `gc=True`) | 5.24s | **1665.4 MB** | **2105.9 MB (−41%)** | `approved` (**4/4 recall**) | `consolidated` (`0.25`, `kl=0.660`) | `0.50` / `0.50` (`kl=1.548`) | **1.00** | `0.0 → 1.0` | `ok` |
+
+### v0.3 GPU Benchmark (`Qwen/Qwen2.5-1.5B-Instruct`, Kaggle Tesla T4 `sm_75`, commit `d9ca3ce`)
+
+Same environment (`21/21` tests passed; `use_reentrant` PyTorch warnings: **`8 → 0`** in both modes):
+
+| Mode | `init_sec` | Mem After Init | Peak VRAM (train) | `d1_fast` (`recall`) | `d1_sleep` (`recall`) | `final_d1` / `final_d2` | `final_core` | Rollback Stress | `svd_diag` |
+|---|---:|---:|---:|---|---|---|---|---|---|
+| **FP16** (`load_in_4bit=False`) | 30.34s | 3208.7 MB | 3916.2 MB | `approved` (`0.75`) | `consolidated` (**`1.00`**) | **`0.75` / `1.00`** | **1.00** | `0.0 → 1.0` | `ok` (`934760c`)\* |
+| **4-bit QLoRA** (`NF4`, `gc=True`) | 6.18s | **1749.1 MB** | **2158.2 MB (−45%)** | `approved` (`0.75`) | `consolidated` (**`1.00`**) | **`0.75` / `1.00`** | **1.00** | `0.0 → 1.0` | `ok` |
+
+\*On `d9ca3ce`, FP16 `svd_diag` (`_build_and_check_combined()` with `combination_type="svd"`) hit `OutOfMemoryError` (`14.21 GiB`). After `934760c` (`torch.no_grad()` + LoRA-only `float32` cast), a focused Tesla T4 check (`nestedlora-v0-3-fp16-svd-check`, `22/22` tests passed) confirmed `ok: true` (`approved: true`, `score: 1.0`, `base_dtype: float16 → float16`), though PEFT's full MLP SVD still peaked at `14140.6 MB` (`13872.4 MB` retained, `124.97s`). Default `reset_fast_after_consolidation=True` never calls this path; exact low-rank QR-SVD is planned for `v0.3.1`.
 
 ## Roadmap
 

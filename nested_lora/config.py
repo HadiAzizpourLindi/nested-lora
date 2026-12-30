@@ -11,24 +11,37 @@ class NestedLoRAConfig:
     fast_r: int = 8
     fast_alpha: int = 16
     fast_lr: float = 3e-4
+    fast_epochs: int = 6
 
     # Slow LoRA: stable consolidation during sleep cycles
     slow_r: int = 16
     slow_alpha: int = 32
     slow_lr: float = 1e-4
+    sleep_epochs: int = 8
 
     target_modules: List[str] = field(
-        default_factory=lambda: ["q_proj", "v_proj", "k_proj", "o_proj"]
+        default_factory=lambda: [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ]
     )
 
     # Prompt formatting & consolidation behavior
     use_chat_template: bool = True
     reset_fast_after_consolidation: bool = True
+    use_cosine_lr: bool = True
+    shuffle_per_epoch: bool = True
     max_seq_length: int = 512
 
     # KL-Divergence regularization during sleep_consolidate()
     kl_weight: float = 0.05
     kl_reference: str = "base"  # "base" or "none"
+    kl_apply_to: str = "replay_only"  # "all" or "replay_only"
 
     # Salience scorer before learn_fast()
     enable_salience_filter: bool = True
@@ -43,6 +56,7 @@ class NestedLoRAConfig:
 
     # Replay buffer and regression gate settings
     replay_buffer_max_size: int = 1000
-    replay_ratio: float = 0.4
+    replay_ratio: float = 0.5
+    min_replay_samples: int = 2
     max_allowed_drop: float = 0.05
     device: str = "cuda"

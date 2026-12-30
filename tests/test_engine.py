@@ -269,6 +269,7 @@ def test_engine_kl_regularization_in_sleep_consolidate(tmp_path, monkeypatch):
         slow_alpha=8,
         kl_weight=0.5,
         kl_reference="base",
+        kl_apply_to="all",
         enable_salience_filter=False,
         device="cpu",
     )
@@ -348,8 +349,9 @@ def test_qlora_requires_cuda_and_skips_to_device(monkeypatch):
         captured["kwargs"] = kwargs
         return FakeModel()
 
-    def fake_prepare(model, use_gradient_checkpointing=False):
+    def fake_prepare(model, use_gradient_checkpointing=False, gradient_checkpointing_kwargs=None):
         captured["prepared_gc"] = use_gradient_checkpointing
+        captured["prepared_gc_kwargs"] = gradient_checkpointing_kwargs
         return model
 
     monkeypatch.setattr("nested_lora.engine.AutoModelForCausalLM.from_pretrained", fake_from_pretrained)
@@ -369,3 +371,222 @@ def test_qlora_requires_cuda_and_skips_to_device(monkeypatch):
     assert captured["bnb_kwargs"]["bnb_4bit_compute_dtype"] == torch.float16
     assert captured["kwargs"]["device_map"] == {"": 0}
     assert captured["prepared_gc"] is True
+    assert captured["prepared_gc_kwargs"] == {"use_reentrant": False}
+
+    # Verify non-quantized loader also passes use_reentrant=False when supported
+    non_q_captured = {}
+
+    class FakePlainModel:
+        def to(self, device):
+            non_q_captured["device"] = device
+            return self
+
+        def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+            non_q_captured["gc_kwargs"] = gradient_checkpointing_kwargs
+
+    monkeypatch.setattr(
+        "nested_lora.engine.AutoModelForCausalLM.from_pretrained",
+        lambda name, **kwargs: FakePlainModel(),
+    )
+    cfg_plain = NestedLoRAConfig(
+        base_model_name="tiny",
+        load_in_4bit=False,
+        gradient_checkpointing=True,
+        device="cpu",
+    )
+    _load_base_model(cfg_plain, "cpu")
+    assert non_q_captured["device"] == "cpu"
+    assert non_q_captured["gc_kwargs"] == {"use_reentrant": False}
+
+
+def test_kl_apply_to_replay_only_and_replay_sizing(tmp_path, monkeypatch):
+    _patch_tiny_model(monkeypatch)
+    gate = RegressionGate(eval_suite=[{"prompt": "p", "expected_substring": ""}], match_mode="substring")
+    cfg = NestedLoRAConfig(
+        base_model_name="tiny",
+        workspace_dir=str(tmp_path / "ws_replay_only"),
+        fast_r=2,
+        fast_alpha=4,
+        slow_r=4,
+        slow_alpha=8,
+        slow_lr=1e-2,
+        kl_weight=0.5,
+        kl_reference="base",
+        kl_apply_to="replay_only",
+        replay_ratio=0.5,
+        min_replay_samples=2,
+        enable_salience_filter=False,
+        device="cpu",
+    )
+    engine = NestedLoRAEngine(cfg, gate)
+
+    # Day 1: replay buffer is empty, so kl_apply_to="replay_only" skips KL completely
+    engine.pending_experiences = [{"prompt": "q1", "response": "a1"}]
+    r1 = engine.sleep_consolidate(epochs=2)
+    assert r1["status"] == "consolidated"
+    assert r1["replay_used"] == 0
+    assert r1["kl_loss"] == 0.0
+    assert r1["loss"] == pytest.approx(r1["ce_loss"], rel=1e-5)
+
+    # Day 2: 1 sample in replay buffer (< min_replay_samples=2), so uses all 1
+    engine.pending_experiences = [
+        {"prompt": "q2", "response": "a2"},
+        {"prompt": "q3", "response": "a3"},
+    ]
+    r2 = engine.sleep_consolidate(epochs=2)
+    assert r2["status"] == "consolidated"
+    assert r2["replay_used"] == 1
+    assert r2["kl_loss"] > 0.0
+    # 1 of 3 samples per epoch has KL applied
+    assert r2["loss"] == pytest.approx(r2["ce_loss"] + 0.5 * r2["kl_loss"] * (1.0 / 3.0), rel=1e-4)
+
+    # Day 3: buffer has 3 samples; 2 pending * 0.5 = 1, floored by min_replay_samples=2
+    engine.pending_experiences = [
+        {"prompt": "q4", "response": "a4"},
+        {"prompt": "q5", "response": "a5"},
+    ]
+    r3 = engine.sleep_consolidate(epochs=2)
+    assert r3["status"] == "consolidated"
+    assert r3["replay_used"] == 2
+    assert r3["kl_loss"] > 0.0
+    assert r3["loss"] == pytest.approx(r3["ce_loss"] + 0.5 * r3["kl_loss"] * (2.0 / 4.0), rel=1e-4)
+
+    # Day 4: ceil rounding with min_replay_samples=1 -> ceil(3 * 0.5) = 2
+    engine.config.min_replay_samples = 1
+    engine.pending_experiences = [
+        {"prompt": "q6", "response": "a6"},
+        {"prompt": "q7", "response": "a7"},
+        {"prompt": "q8", "response": "a8"},
+    ]
+    r4 = engine.sleep_consolidate(epochs=1)
+    assert r4["status"] == "consolidated"
+    assert r4["replay_used"] == 2
+
+    # Invalid kl_apply_to fails loudly
+    engine.pending_experiences = [{"prompt": "x", "response": "y"}]
+    engine.config.kl_apply_to = "invalid"
+    with pytest.raises(ValueError, match="Unsupported kl_apply_to"):
+        engine.sleep_consolidate(epochs=1)
+
+
+def test_engine_default_epochs_cosine_lr_and_shuffle(tmp_path, monkeypatch):
+    _patch_tiny_model(monkeypatch)
+    gate = RegressionGate(eval_suite=[{"prompt": "p", "expected_substring": ""}], match_mode="substring")
+    cfg = NestedLoRAConfig(
+        base_model_name="tiny",
+        workspace_dir=str(tmp_path / "ws_sched"),
+        fast_r=2,
+        fast_alpha=4,
+        slow_r=4,
+        slow_alpha=8,
+        fast_epochs=2,
+        sleep_epochs=3,
+        use_cosine_lr=True,
+        shuffle_per_epoch=True,
+        enable_salience_filter=False,
+        device="cpu",
+    )
+    engine = NestedLoRAEngine(cfg, gate)
+
+    shuffle_calls = 0
+    real_shuffle = __import__("random").shuffle
+
+    def tracking_shuffle(seq):
+        nonlocal shuffle_calls
+        shuffle_calls += 1
+        return real_shuffle(seq)
+
+    created_schedulers = []
+    real_cosine = torch.optim.lr_scheduler.CosineAnnealingLR
+
+    class TrackingCosine(real_cosine):
+        def __init__(self, optimizer, T_max, eta_min=0, *args, **kwargs):
+            super().__init__(optimizer, T_max, eta_min=eta_min, *args, **kwargs)
+            created_schedulers.append(self)
+
+    monkeypatch.setattr("nested_lora.engine.random.shuffle", tracking_shuffle)
+    monkeypatch.setattr("nested_lora.engine.torch.optim.lr_scheduler.CosineAnnealingLR", TrackingCosine)
+
+    samples = [
+        {"prompt": "p1", "response": "r1"},
+        {"prompt": "p2", "response": "r2"},
+    ]
+    res_fast = engine.learn_fast(samples)  # uses config.fast_epochs=2
+    assert res_fast["status"] == "approved"
+    assert shuffle_calls == 2
+    assert len(created_schedulers) == 1
+    assert created_schedulers[0].T_max == 2 * len(samples)
+    assert created_schedulers[0].last_epoch == 2 * len(samples)
+    assert created_schedulers[0].eta_min == pytest.approx(cfg.fast_lr * 0.1)
+
+    shuffle_calls = 0
+    created_schedulers.clear()
+    res_sleep = engine.sleep_consolidate()  # uses config.sleep_epochs=3
+    assert res_sleep["status"] == "consolidated"
+    assert shuffle_calls == 3
+    assert len(created_schedulers) == 1
+    assert created_schedulers[0].T_max == 3 * len(samples)
+    assert created_schedulers[0].last_epoch == 3 * len(samples)
+    assert created_schedulers[0].eta_min == pytest.approx(cfg.slow_lr * 0.1)
+
+
+def test_build_and_check_combined_no_grad_and_lora_only_cast(tmp_path, monkeypatch):
+    _patch_tiny_model(monkeypatch)
+    gate = RegressionGate(eval_suite=[{"prompt": "p", "expected_substring": ""}], match_mode="substring")
+    cfg = NestedLoRAConfig(
+        base_model_name="tiny",
+        workspace_dir=str(tmp_path / "ws_svd"),
+        fast_r=2,
+        fast_alpha=4,
+        slow_r=4,
+        slow_alpha=8,
+        enable_salience_filter=False,
+        device="cpu",
+    )
+    engine = NestedLoRAEngine(cfg, gate)
+
+    # Convert base weights and LoRA weights to float16 to simulate FP16 GPU mode
+    engine.model.to(torch.float16)
+    base_param_names = [
+        name for name, p in engine.model.named_parameters() if "lora_" not in name and p.dtype == torch.float16
+    ]
+    lora_param_names = [
+        name for name, p in engine.model.named_parameters() if "lora_" in name and p.dtype == torch.float16
+    ]
+    assert base_param_names and lora_param_names
+
+    # Ensure model.to() is never called during SVD combination
+    def fail_to(*args, **kwargs):
+        raise AssertionError("model.to() must not be called during _build_and_check_combined()")
+
+    monkeypatch.setattr(engine.model, "to", fail_to)
+
+    real_add_weighted = engine.model.add_weighted_adapter
+    observed = {}
+
+    def spy_add_weighted(*args, **kwargs):
+        observed["grad_enabled"] = torch.is_grad_enabled()
+        params = dict(engine.model.named_parameters())
+        observed["base_dtypes"] = {params[n].dtype for n in base_param_names}
+        observed["lora_dtypes"] = {params[n].dtype for n in lora_param_names}
+        return real_add_weighted(*args, **kwargs)
+
+    monkeypatch.setattr(engine.model, "add_weighted_adapter", spy_add_weighted)
+    gate.check = lambda model, tok, device="cpu": (True, 1.0)
+
+    approved, score = engine._build_and_check_combined()
+    assert approved is True
+    assert score == 1.0
+    assert observed["grad_enabled"] is False
+    assert observed["base_dtypes"] == {torch.float16}
+    assert observed["lora_dtypes"] == {torch.float32}
+
+    after_params = dict(engine.model.named_parameters())
+    assert {after_params[n].dtype for n in base_param_names} == {torch.float16}
+    assert {after_params[n].dtype for n in lora_param_names} == {torch.float16}
+    combined_lora_dtypes = {
+        p.dtype for n, p in after_params.items() if "lora_" in n and ".combined." in n
+    }
+    assert combined_lora_dtypes == {torch.float16}
+
+
