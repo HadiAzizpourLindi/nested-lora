@@ -91,10 +91,10 @@ Same environment (`21/21` tests passed; `use_reentrant` PyTorch warnings: **`8 �
 
 | Mode | `init_sec` | Mem After Init | Peak VRAM (train) | `d1_fast` (`recall`) | `d1_sleep` (`recall`) | `final_d1` / `final_d2` | `final_core` | Rollback Stress | `svd_diag` |
 |---|---:|---:|---:|---|---|---|---|---|---|
-| **FP16** (`load_in_4bit=False`) | 30.34s | 3208.7 MB | 3916.2 MB | `approved` (`0.75`) | `consolidated` (**`1.00`**) | **`0.75` / `1.00`** | **1.00** | `0.0 → 1.0` | OOM\* |
+| **FP16** (`load_in_4bit=False`) | 30.34s | 3208.7 MB | 3916.2 MB | `approved` (`0.75`) | `consolidated` (**`1.00`**) | **`0.75` / `1.00`** | **1.00** | `0.0 → 1.0` | `ok` (`934760c`)\* |
 | **4-bit QLoRA** (`NF4`, `gc=True`) | 6.18s | **1749.1 MB** | **2158.2 MB (−45%)** | `approved` (`0.75`) | `consolidated` (**`1.00`**) | **`0.75` / `1.00`** | **1.00** | `0.0 → 1.0` | `ok` |
 
-\*On `d9ca3ce`, FP16 `svd_diag` (`_build_and_check_combined()` with `combination_type="svd"`) hit `OutOfMemoryError` (`14.21 GiB`) because it cast the full base model to `float32` without `torch.no_grad()`. Fixed on this branch by running `add_weighted_adapter()` under `torch.no_grad()` and upcasting only `lora_` parameters to `float32` (covered by unit test; follow-up T4 verification pending).
+\*On `d9ca3ce`, FP16 `svd_diag` (`_build_and_check_combined()` with `combination_type="svd"`) hit `OutOfMemoryError` (`14.21 GiB`). After `934760c` (`torch.no_grad()` + LoRA-only `float32` cast), a focused Tesla T4 check (`nestedlora-v0-3-fp16-svd-check`, `22/22` tests passed) confirmed `ok: true` (`approved: true`, `score: 1.0`, `base_dtype: float16 → float16`), though PEFT's full MLP SVD still peaked at `14140.6 MB` (`13872.4 MB` retained, `124.97s`). Default `reset_fast_after_consolidation=True` never calls this path; exact low-rank QR-SVD is planned for `v0.3.1`.
 
 ## Roadmap
 
