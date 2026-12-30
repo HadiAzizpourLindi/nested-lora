@@ -529,3 +529,64 @@ def test_engine_default_epochs_cosine_lr_and_shuffle(tmp_path, monkeypatch):
     assert created_schedulers[0].last_epoch == 3 * len(samples)
     assert created_schedulers[0].eta_min == pytest.approx(cfg.slow_lr * 0.1)
 
+
+def test_build_and_check_combined_no_grad_and_lora_only_cast(tmp_path, monkeypatch):
+    _patch_tiny_model(monkeypatch)
+    gate = RegressionGate(eval_suite=[{"prompt": "p", "expected_substring": ""}], match_mode="substring")
+    cfg = NestedLoRAConfig(
+        base_model_name="tiny",
+        workspace_dir=str(tmp_path / "ws_svd"),
+        fast_r=2,
+        fast_alpha=4,
+        slow_r=4,
+        slow_alpha=8,
+        enable_salience_filter=False,
+        device="cpu",
+    )
+    engine = NestedLoRAEngine(cfg, gate)
+
+    # Convert base weights and LoRA weights to float16 to simulate FP16 GPU mode
+    engine.model.to(torch.float16)
+    base_param_names = [
+        name for name, p in engine.model.named_parameters() if "lora_" not in name and p.dtype == torch.float16
+    ]
+    lora_param_names = [
+        name for name, p in engine.model.named_parameters() if "lora_" in name and p.dtype == torch.float16
+    ]
+    assert base_param_names and lora_param_names
+
+    # Ensure model.to() is never called during SVD combination
+    def fail_to(*args, **kwargs):
+        raise AssertionError("model.to() must not be called during _build_and_check_combined()")
+
+    monkeypatch.setattr(engine.model, "to", fail_to)
+
+    real_add_weighted = engine.model.add_weighted_adapter
+    observed = {}
+
+    def spy_add_weighted(*args, **kwargs):
+        observed["grad_enabled"] = torch.is_grad_enabled()
+        params = dict(engine.model.named_parameters())
+        observed["base_dtypes"] = {params[n].dtype for n in base_param_names}
+        observed["lora_dtypes"] = {params[n].dtype for n in lora_param_names}
+        return real_add_weighted(*args, **kwargs)
+
+    monkeypatch.setattr(engine.model, "add_weighted_adapter", spy_add_weighted)
+    gate.check = lambda model, tok, device="cpu": (True, 1.0)
+
+    approved, score = engine._build_and_check_combined()
+    assert approved is True
+    assert score == 1.0
+    assert observed["grad_enabled"] is False
+    assert observed["base_dtypes"] == {torch.float16}
+    assert observed["lora_dtypes"] == {torch.float32}
+
+    after_params = dict(engine.model.named_parameters())
+    assert {after_params[n].dtype for n in base_param_names} == {torch.float16}
+    assert {after_params[n].dtype for n in lora_param_names} == {torch.float16}
+    combined_lora_dtypes = {
+        p.dtype for n, p in after_params.items() if "lora_" in n and ".combined." in n
+    }
+    assert combined_lora_dtypes == {torch.float16}
+
+

@@ -85,6 +85,17 @@ Environment: `torch 2.11.0+cu130`, `transformers 5.20.2`, `peft 0.21.2`, `bitsan
 | **FP16** (`load_in_4bit=False`) | 27.62s | 3124.1 MB | 3570.7 MB | `rolled_back` (`gate=0.9`) | `skipped` | `0.25` / `0.50` (`kl=0.875`) | **1.00** | `0.0 → 1.0` | `ok` |
 | **4-bit QLoRA** (`NF4`, `gc=True`) | 5.24s | **1665.4 MB** | **2105.9 MB (−41%)** | `approved` (**4/4 recall**) | `consolidated` (`0.25`, `kl=0.660`) | `0.50` / `0.50` (`kl=1.548`) | **1.00** | `0.0 → 1.0` | `ok` |
 
+### v0.3 GPU Benchmark (`Qwen/Qwen2.5-1.5B-Instruct`, Kaggle Tesla T4 `sm_75`, commit `d9ca3ce`)
+
+Same environment (`21/21` tests passed; `use_reentrant` PyTorch warnings: **`8 → 0`** in both modes):
+
+| Mode | `init_sec` | Mem After Init | Peak VRAM (train) | `d1_fast` (`recall`) | `d1_sleep` (`recall`) | `final_d1` / `final_d2` | `final_core` | Rollback Stress | `svd_diag` |
+|---|---:|---:|---:|---|---|---|---|---|---|
+| **FP16** (`load_in_4bit=False`) | 30.34s | 3208.7 MB | 3916.2 MB | `approved` (`0.75`) | `consolidated` (**`1.00`**) | **`0.75` / `1.00`** | **1.00** | `0.0 → 1.0` | OOM\* |
+| **4-bit QLoRA** (`NF4`, `gc=True`) | 6.18s | **1749.1 MB** | **2158.2 MB (−45%)** | `approved` (`0.75`) | `consolidated` (**`1.00`**) | **`0.75` / `1.00`** | **1.00** | `0.0 → 1.0` | `ok` |
+
+\*On `d9ca3ce`, FP16 `svd_diag` (`_build_and_check_combined()` with `combination_type="svd"`) hit `OutOfMemoryError` (`14.21 GiB`) because it cast the full base model to `float32` without `torch.no_grad()`. Fixed on this branch by running `add_weighted_adapter()` under `torch.no_grad()` and upcasting only `lora_` parameters to `float32` (covered by unit test; follow-up T4 verification pending).
+
 ## Roadmap
 
 - [x] 4-bit QLoRA support via `bitsandbytes`

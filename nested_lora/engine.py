@@ -308,24 +308,30 @@ class NestedLoRAEngine:
             self.model.delete_adapter("combined")
 
         comb_type = "linear" if self.config.fast_r == self.config.slow_r else "svd"
-        orig_dtype = next(self.model.parameters()).dtype
-        casted_for_svd = (
-            (not self.config.load_in_4bit)
-            and comb_type == "svd"
-            and orig_dtype in (torch.bfloat16, torch.float16)
-        )
+        saved_dtypes: Dict[str, torch.dtype] = {}
         try:
-            if casted_for_svd:
-                self.model.to(torch.float32)
-            self.model.add_weighted_adapter(
-                adapters=["slow", "fast"],
-                weights=[0.7, 0.3],
-                adapter_name="combined",
-                combination_type=comb_type,
-            )
+            with torch.no_grad():
+                if (not self.config.load_in_4bit) and comb_type == "svd":
+                    for name, param in self.model.named_parameters():
+                        if "lora_" in name and param.dtype in (torch.bfloat16, torch.float16):
+                            saved_dtypes[name] = param.dtype
+                            param.data = param.data.to(torch.float32)
+                self.model.add_weighted_adapter(
+                    adapters=["slow", "fast"],
+                    weights=[0.7, 0.3],
+                    adapter_name="combined",
+                    combination_type=comb_type,
+                )
         finally:
-            if casted_for_svd:
-                self.model.to(orig_dtype)
+            if saved_dtypes:
+                restore_dtype = next(iter(saved_dtypes.values()))
+                for name, param in self.model.named_parameters():
+                    if name in saved_dtypes:
+                        param.data = param.data.to(saved_dtypes[name])
+                    elif "lora_" in name and ".combined." in name and param.dtype != restore_dtype:
+                        param.data = param.data.to(restore_dtype)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         self.model.set_adapter("combined")
         approved, score = self.gate.check(self.model, self.tokenizer, self.device)
